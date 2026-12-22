@@ -1,0 +1,7 @@
+{
+  "DirectoryServerAddress": "127.0.0.1",
+  "DirectoryServerPort": 6050,
+  "PlatformConfig": {
+    "AllowFakeTickets": true
+  }
+}

@@ -1,0 +1,40 @@
+# Build results
+bin/
+obj/
+dist/
+publish/
+out/
+
+# Visual Studio / IDEs
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.swp
+*~
+
+# NuGet & Test outputs
+*.nupkg
+*.snupkg
+TestResults/
+*.trx
+*.coverage
+
+# AtlasRoguesServer runtime & local files
+certs/
+*.pfx
+*.cer
+*.crt
+*.key
+server-config.json
+AtlasRoguesConfig.local.json
+data/profiles/
+Data/profiles/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini

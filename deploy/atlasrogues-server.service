@@ -1,0 +1,20 @@
+[Unit]
+Description=Atlas Rogues Local/LAN Master, Lobby & Monitor Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/atlasrogues
+ExecStart=/opt/atlasrogues/AtlasRoguesServer --headless --bind 0.0.0.0 --advertise auto
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+# Optional overrides:
+# Environment=ATLAS_ADVERTISE=192.168.1.50
+# Environment=ATLAS_DATA_DIR=/var/lib/atlasrogues
+
+[Install]
+WantedBy=multi-user.target
