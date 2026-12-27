@@ -23,6 +23,12 @@ public sealed class ServerConfig
 
     public int CoOpWebPort { get; set; } = 6080;
 
+    public int CoOpRelayPort { get; set; } = 6095;
+
+    public int CoOpRelayRangeStart { get; set; } = 16100;
+
+    public int CoOpRelayRangeEnd { get; set; } = 16200;
+
     public bool UseTls { get; set; } = true;
 
     public string CertificatePfxPath { get; set; } = "certs/atlasrogues.pfx";

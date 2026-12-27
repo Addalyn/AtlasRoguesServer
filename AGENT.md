@@ -50,9 +50,12 @@ AtlasRoguesServer/
 │   ├── MonitorServer.cs           # wss://:6070/MonitorGameServerSessionManager
 │   ├── CoOpSessionRegistry.cs     # Co-Op lobby registry, GUID validation, LAN/WAN IP ordering
 │   ├── CoOpInviteWebServer.cs     # http://:6080 (/ , /join/<guid>, /api/sessions, /health)
+│   ├── CoOpRelayProtocol.cs       # Framed binary multiplex protocol for Co-Op reverse-tunnel relay
+│   ├── CoOpRelayServer.cs         # tls://:6095 control + 16100-16200 public guest relay pool
+│   ├── CoOpRelayClient.cs         # Outbound --relay host client (zero port forwarding!)
 │   └── RunSaveEditor.cs           # Optional local .run save gear utility (--give-gear/--clear-gear)
 ├── Testing/
-│   └── ProtocolSelfTest.cs        # Live end-to-end WSS + HTTP test suite (13 test groups)
+│   └── ProtocolSelfTest.cs        # Live end-to-end WSS + HTTP + Relay test suite (14 test groups)
 ├── deploy/
 │   └── atlasrogues-server.service # Linux systemd unit file
 ├── build-releases.ps1             # Windows script: publishes dist/win-x64 + dist/linux-x64
@@ -69,12 +72,14 @@ AtlasRoguesServer/
 | `LobbyServer` | `6060` | Yes | `wss://<host>:<port>/LobbyGameClientSessionManager` |
 | `MonitorServer` | `6070` | Yes | `wss://<host>:<port>/MonitorGameServerSessionManager` |
 | `CoOpInviteWebServer` | `6080` | Yes (`0` disables) | `http://<host>:<port>/` (`/join/<guid>`, `/api/sessions`, `/health`) |
+| `CoOpRelayServer` | `6095` (+ `16100–16200`) | Yes (`0` disables) | `tls://<host>:6095` Host outbound tunnel + public TCP guest ports |
 
 **How matches actually execute (in-process GameServer):**
 - `AtlasRogues.exe` embeds its own `ServerGameManager`.
 - When `LobbyServer` replies to `RegisterGameClientRequest`, `RegisterGameClientResponse` supplies `DevServerConnectionUrl` + `DevServerConnectionPort` pointing to `MonitorServer` (`:6070`).
 - The client's built-in `ServerGameManager` connects to `MonitorServer`, sends `RegisterGameServerRequest`, and later hosts tactical combat locally on **Telepathy TCP `:7777`** when `MonitorServer` sends `LaunchGameRequest`.
-- Co-Op lobby sync runs P2P between players via the host's built-in `CoOpSessionManager` on **TCP `:7778`**, discovered via `LobbyServer`'s `RegisterCoOpSession` / `JoinCoOpSession`.
+- Co-Op lobby sync runs between players via the host's built-in `CoOpSessionManager` on **TCP `:6090`** (default `CommonServerConfig.CoOpSessionHostListenPort`), discovered via `LobbyServer`'s `RegisterCoOpSession` / `JoinCoOpSession`.
+- **Zero-port-forwarding Co-Op Relay**: Hosts behind NAT/CGNAT run `AtlasRoguesServer --relay --server <host> --user <user> --password <pass>`. `LobbyServer` automatically routes Co-Op guests to the host's allocated public relay ports on `AtlasRoguesServer` for both Lobby (`:6090`) and Combat (`:7777`).
 
 ---
 
@@ -160,6 +165,10 @@ dotnet run -c Release --project AtlasRoguesServer.csproj -- --self-test --port-o
 - `--public-host <hostname>` / `ATLAS_PUBLIC_HOST` (used in printed Co-Op web invite URLs)
 - `--port-offset <n>` / `ATLAS_PORT_OFFSET`
 - `--coop-web-port <port>` / `ATLAS_COOP_WEB_PORT` (`0` disables HTTP invite server)
+- `--relay-port <port>` / `ATLAS_RELAY_PORT` (`0` disables Co-Op TCP relay server; default `6095`)
+- `--relay-range-start <port>` / `ATLAS_RELAY_RANGE_START` (default `16100`)
+- `--relay-range-end <port>` / `ATLAS_RELAY_RANGE_END` (default `16200`)
+- `--relay [--server <host>] [--user <user>] [--password <pass>] [--relay-port <port>] [--port-offset <n>] [--game-config <path>] [--no-tls]` (runs Host-side Co-Op reverse-tunnel client — zero port forwarding needed!)
 - `--data-dir <path>` / `ATLAS_DATA_DIR`
 - `--headless` (auto-enabled when stdin is redirected; supports `SIGTERM` / `SIGINT`)
 - `--set-password <username> <password>` (admin password reset / pre-registration)

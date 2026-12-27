@@ -14,6 +14,10 @@ TimeoutStopSec=15
 
 # Optional overrides:
 # Environment=ATLAS_ADVERTISE=192.168.1.50
+# Environment=ATLAS_PUBLIC_HOST=rouges.evos.live
+# Environment=ATLAS_RELAY_PORT=6095
+# Environment=ATLAS_RELAY_RANGE_START=16100
+# Environment=ATLAS_RELAY_RANGE_END=16200
 # Environment=ATLAS_DATA_DIR=/var/lib/atlasrogues
 
 [Install]

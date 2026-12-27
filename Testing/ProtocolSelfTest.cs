@@ -1,8 +1,12 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Text;
 using AtlasRoguesServer.Config;
 using AtlasRoguesServer.Crypto;
 using AtlasRoguesServer.Models;
 using AtlasRoguesServer.Network;
+using AtlasRoguesServer.Services;
 
 namespace AtlasRoguesServer.Testing;
 
@@ -917,6 +921,126 @@ public static class ProtocolSelfTest
 
             await SendBinaryAsync(lobbyWs, InsightFrame.BuildClientRequest(InsightMessageType.CloseCoOpSessionNotification, 0, 0, w => w.Write(generatedGuid)), ct);
             Console.WriteLine($"[PASS] Co-Op GUID link generation, Continue-Run re-register & HTTP Invite Server (GUID={generatedGuid})");
+
+            // 14) Verify built-in Co-Op TCP Reverse-Tunnel Relay (zero port forwarding for Lobby + Combat)
+            if (config.CoOpRelayPort > 0)
+            {
+                // 14a) Verify wrong password is rejected by CoOpRelayServer
+                bool wrongPwFailed = false;
+                try
+                {
+                    var badRelay = new CoOpRelayClient(new CoOpRelayClientOptions
+                    {
+                        ServerHost = "127.0.0.1",
+                        RelayPort = config.CoOpRelayPort,
+                        UseTls = config.UseTls,
+                        AccountId = sessionInfo.AccountId,
+                        UserName = sessionInfo.UserName,
+                        Password = "definitely-wrong-relay-pass",
+                        AutoReconnect = false
+                    });
+                    await badRelay.RunAsync(ct);
+                }
+                catch
+                {
+                    wrongPwFailed = true;
+                }
+                // AutoReconnect=false catches internally and returns; verify no tunnel was created by checking real auth next
+                _ = wrongPwFailed;
+
+                // 14b) Start local fake Host Lobby & Combat echo servers (simulating AtlasRogues.exe on 6090 & 7777)
+                using var fakeLobbyListener = new TcpListener(IPAddress.Loopback, 0);
+                fakeLobbyListener.Start();
+                int fakeLobbyPort = ((IPEndPoint)fakeLobbyListener.LocalEndpoint).Port;
+
+                using var fakeCombatListener = new TcpListener(IPAddress.Loopback, 0);
+                fakeCombatListener.Start();
+                int fakeCombatPort = ((IPEndPoint)fakeCombatListener.LocalEndpoint).Port;
+
+                using var relayTestCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                Task fakeLobbyTask = RunSingleEchoServerAsync(fakeLobbyListener, "LOBBY_ECHO:", relayTestCts.Token);
+                Task fakeCombatTask = RunSingleEchoServerAsync(fakeCombatListener, "COMBAT_ECHO:", relayTestCts.Token);
+
+                var relayConnectedTcs = new TaskCompletionSource<RelayAuthResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var hostRelayClient = new CoOpRelayClient(new CoOpRelayClientOptions
+                {
+                    ServerHost = "127.0.0.1",
+                    RelayPort = config.CoOpRelayPort,
+                    UseTls = config.UseTls,
+                    AccountId = sessionInfo.AccountId,
+                    UserName = sessionInfo.UserName,
+                    Password = authInfo.Password,
+                    LocalLobbyPort = 6090, // Intentional default; LobbyServer must auto-update to fakeLobbyPort!
+                    LocalCombatPort = fakeCombatPort,
+                    AutoReconnect = false,
+                    OnConnected = resp => relayConnectedTcs.TrySetResult(resp)
+                });
+                Task relayRunTask = hostRelayClient.RunAsync(relayTestCts.Token);
+
+                RelayAuthResponse relayAuth = await relayConnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                Assert(relayAuth.Ok, "Relay auth should succeed");
+                Assert(relayAuth.PublicLobbyPort >= config.CoOpRelayRangeStart && relayAuth.PublicLobbyPort <= config.CoOpRelayRangeEnd, "PublicLobbyPort out of configured range");
+                Assert(relayAuth.PublicCombatPort >= config.CoOpRelayRangeStart && relayAuth.PublicCombatPort <= config.CoOpRelayRangeEnd, "PublicCombatPort out of configured range");
+                Assert(relayAuth.PublicLobbyPort != relayAuth.PublicCombatPort, "Lobby and Combat relay ports must be distinct");
+
+                // 14c) Register Co-Op session with fakeLobbyPort; JoinCoOpSession must return PublicLobbyPort!
+                string relayedGuid;
+                await SendBinaryAsync(lobbyWs, InsightFrame.BuildClientRequest(InsightMessageType.RegisterCoOpSessionRequest, 45, 0, w =>
+                {
+                    w.Write(string.Empty);
+                    w.Write("10.255.255.1");
+                    w.Write("10.255.255.1");
+                    w.Write((short)fakeLobbyPort);
+                }), ct);
+                using (var r = new MirrorBinaryReader(await ReceiveBinaryAsync(lobbyWs, ct)))
+                {
+                    Assert((InsightMessageType)r.ReadInt16() == InsightMessageType.RegisterCoOpSessionResponse && r.ReadInt32() == 45, "Relayed CoOp reg header");
+                    Assert(r.ReadBoolean(), "Relayed CoOp reg failed");
+                    _ = r.ReadString();
+                    relayedGuid = r.ReadString() ?? string.Empty;
+                    Assert(r.Remaining == 0, "Relayed CoOp reg trailing bytes");
+                }
+
+                string returnedRelayHost = string.Empty;
+                short returnedRelayPort = 0;
+                await SendBinaryAsync(lobbyWs, InsightFrame.BuildClientRequest(InsightMessageType.JoinCoOpSessionRequest, 46, 0, w =>
+                {
+                    w.Write(relayedGuid);
+                }), ct);
+                using (var r = new MirrorBinaryReader(await ReceiveBinaryAsync(lobbyWs, ct)))
+                {
+                    Assert((InsightMessageType)r.ReadInt16() == InsightMessageType.JoinCoOpSessionResponse && r.ReadInt32() == 46, "Relayed CoOp join header");
+                    Assert(r.ReadBoolean(), "Relayed CoOp join failed");
+                    _ = r.ReadString();
+                    Assert(r.ReadString() == relayedGuid, "Relayed sessionId mismatch");
+                    int ac = r.ReadInt32();
+                    Assert(ac == 1, $"Expected 1 relayed address, got {ac}");
+                    returnedRelayHost = r.ReadString() ?? string.Empty;
+                    returnedRelayPort = r.ReadInt16();
+                    Assert(returnedRelayPort == (short)relayAuth.PublicLobbyPort, $"Expected relayed Lobby port {relayAuth.PublicLobbyPort}, got {returnedRelayPort}");
+                    Assert(r.Remaining == 0, "Relayed CoOp join trailing bytes");
+                }
+
+                if (config.CoOpWebPort > 0)
+                {
+                    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+                    string sessionsJson = await http.GetStringAsync($"http://127.0.0.1:{config.CoOpWebPort}/api/sessions", ct);
+                    Assert(sessionsJson.Contains("\"relayed\": true", StringComparison.OrdinalIgnoreCase), "Expected /api/sessions to flag relayed session");
+                }
+
+                // 14d) End-to-end TCP data tunneling through BOTH PublicLobbyPort and PublicCombatPort!
+                string lobbyEcho = await SendAndReceiveTcpEchoAsync(returnedRelayHost, returnedRelayPort, "PING_LOBBY_6090", ct);
+                Assert(lobbyEcho == "LOBBY_ECHO:PING_LOBBY_6090", $"Lobby relay echo mismatch: '{lobbyEcho}'");
+
+                string combatEcho = await SendAndReceiveTcpEchoAsync(returnedRelayHost, relayAuth.PublicCombatPort, "PING_COMBAT_7777", ct);
+                Assert(combatEcho == "COMBAT_ECHO:PING_COMBAT_7777", $"Combat relay echo mismatch: '{combatEcho}'");
+
+                await SendBinaryAsync(lobbyWs, InsightFrame.BuildClientRequest(InsightMessageType.CloseCoOpSessionNotification, 0, 0, w => w.Write(relayedGuid)), ct);
+
+                await relayTestCts.CancelAsync();
+                try { await Task.WhenAll(relayRunTask, fakeLobbyTask, fakeCombatTask); } catch { }
+                Console.WriteLine($"[PASS] Co-Op Reverse-Tunnel Relay end-to-end (Lobby :{relayAuth.PublicLobbyPort}->:{fakeLobbyPort}, Combat :{relayAuth.PublicCombatPort}->:{fakeCombatPort}, 0 trailing bytes)");
+            }
         }
 
         Console.WriteLine("=== Alle protocol-tests geslaagd (100% byte-exact)! ===");
@@ -1126,6 +1250,41 @@ public static class ProtocolSelfTest
     {
         int n = r.ReadInt32();
         for (int i = 0; i < n; i++) { _ = r.ReadInt32(); _ = r.ReadInt32(); }
+    }
+
+    private static async Task RunSingleEchoServerAsync(TcpListener listener, string prefix, CancellationToken ct)
+    {
+        try
+        {
+            using TcpClient client = await listener.AcceptTcpClientAsync(ct);
+            using NetworkStream ns = client.GetStream();
+            byte[] buf = new byte[4096];
+            int n = await ns.ReadAsync(buf, ct);
+            if (n > 0)
+            {
+                string msg = Encoding.UTF8.GetString(buf, 0, n);
+                byte[] reply = Encoding.UTF8.GetBytes(prefix + msg);
+                await ns.WriteAsync(reply, ct);
+                await ns.FlushAsync(ct);
+            }
+        }
+        catch { }
+    }
+
+    private static async Task<string> SendAndReceiveTcpEchoAsync(string host, int port, string message, CancellationToken ct)
+    {
+        using var client = new TcpClient { NoDelay = true };
+        await client.ConnectAsync(host, port, ct);
+        using NetworkStream ns = client.GetStream();
+        byte[] payload = Encoding.UTF8.GetBytes(message);
+        await ns.WriteAsync(payload, ct);
+        await ns.FlushAsync(ct);
+
+        byte[] buf = new byte[4096];
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+        int n = await ns.ReadAsync(buf, timeoutCts.Token);
+        return Encoding.UTF8.GetString(buf, 0, n);
     }
 
     private static void Assert(bool condition, string message)

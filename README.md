@@ -64,10 +64,10 @@ The server runs natively on **Windows** (`win-x64`) and **Linux** (`linux-x64` /
 
 ### Running on a Linux Server
 1. Copy `dist/linux-x64/` to your Linux machine (e.g. `/opt/atlasrogues/`), keeping `Data/missions.json` and `Data/gears.json` next to `AtlasRoguesServer`.
-2. Make the binary executable and open TCP ports **6050**, **6060**, and **6070**:
+2. Make the binary executable and open TCP ports **6050**, **6060**, **6070**, **6080** (Co-Op web invites), and **6095 + 16100–16200** (optional zero-port-forwarding Co-Op relay):
    ```bash
    chmod +x /opt/atlasrogues/AtlasRoguesServer
-   /opt/atlasrogues/AtlasRoguesServer --bind 0.0.0.0 --advertise auto
+   /opt/atlasrogues/AtlasRoguesServer --bind 0.0.0.0 --advertise auto --public-host your-server-domain.com
    ```
    Or install as a `systemd` service using `deploy/atlasrogues-server.service`:
    ```bash
@@ -75,6 +75,16 @@ The server runs natively on **Windows** (`win-x64`) and **Linux** (`linux-x64` /
    sudo systemctl daemon-reload
    sudo systemctl enable --now atlasrogues-server
    ```
+
+### Co-Op Without Port Forwarding (Built-in Relay Mode)
+Normally Atlas Rogues Co-Op requires the Host to forward **TCP 6090** (Co-Op Lobby) and **TCP 7777** (Combat). With the built-in relay, **neither player needs to port-forward anything**:
+1. On your server, ensure TCP **6095** and the relay pool (**16100–16200**, configurable via `--relay-range-start` / `--relay-range-end`) are open and `--public-host <your-domain-or-ip>` is set.
+2. On the **Host PC**, run the same binary in `--relay` mode (auto-reads `AtlasRoguesConfig.json` / `.local.json` if nearby, or pass flags directly):
+   ```powershell
+   .\AtlasRoguesServer.exe --relay --server rouges.evos.live --user YourUser --password YourPassword
+   ```
+   *(If your server uses a `--port-offset` like `1` so Directory is `6051`, pass `--port-offset 1` or `--relay-port 6096`.)*
+3. Host Co-Op in `AtlasRogues.exe` as usual and share the invite link. Guests automatically connect through your server's public relay ports for both the Overworld lobby and Tactical Combat!
 3. **Trust the generated certificate on every game client**:
    On first launch, the server creates both `certs/atlasrogues.cer` (Windows DER) and `certs/atlasrogues.crt` (Linux PEM).
    - **Windows client**: `Import-Certificate -FilePath atlasrogues.cer -CertStoreLocation Cert:\CurrentUser\Root`
@@ -89,7 +99,12 @@ The server runs natively on **Windows** (`win-x64`) and **Linux** (`linux-x64` /
 | `--bind <ip>` | `ATLAS_BIND` | Bind IP (default `0.0.0.0`) |
 | `--advertise <ip\|auto>` | `ATLAS_ADVERTISE` | Lobby/Monitor IP advertised to clients (`auto` returns `127.0.0.1` for local clients and the LAN IP for remote clients) |
 | `--data-dir <path>` | `ATLAS_DATA_DIR` | Directory for `profiles/` persistence |
-| `--port-offset <n>` | `ATLAS_PORT_OFFSET` | Shift ports 6050/6060/6070 by `n` |
+| `--port-offset <n>` | `ATLAS_PORT_OFFSET` | Shift ports 6050/6060/6070/6080/6095 + relay pool by `n` |
+| `--public-host <host>` | `ATLAS_PUBLIC_HOST` | Public hostname/IP advertised to remote Co-Op guests & invite links |
+| `--relay-port <port>` | `ATLAS_RELAY_PORT` | Co-Op relay control port (default `6095`; `0` disables) |
+| `--relay-range-start <p>` | `ATLAS_RELAY_RANGE_START` | Start of public TCP guest relay port pool (default `16100`) |
+| `--relay-range-end <p>` | `ATLAS_RELAY_RANGE_END` | End of public TCP guest relay port pool (default `16200`) |
+| `--relay [--server <h>] [--user <u>] [--password <p>]` | `ATLAS_SERVER`, `ATLAS_USER`, `ATLAS_PASSWORD` | Run as Host-side Co-Op reverse-tunnel client (no port forwarding needed) |
 | `--headless` | *(auto when stdin redirected)* | Run without interactive console prompt (`SIGTERM`/`SIGINT` supported) |
 | `--give-gear [--run-dir <path>] [--replace]` | — | Inject all 224 playable gears into local `.run` save files |
 | `--self-test` | — | Run the full byte-exact WSS protocol test suite and exit |

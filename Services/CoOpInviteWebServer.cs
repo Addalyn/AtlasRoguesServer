@@ -14,16 +14,18 @@ public sealed class CoOpInviteWebServer : IAsyncDisposable
 {
     private readonly ServerConfig _config;
     private readonly CoOpSessionRegistry _registry;
+    private readonly CoOpRelayServer? _relayServer;
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
     private Task? _acceptTask;
 
     public int Port => _config.CoOpWebPort;
 
-    public CoOpInviteWebServer(ServerConfig config, CoOpSessionRegistry registry)
+    public CoOpInviteWebServer(ServerConfig config, CoOpSessionRegistry registry, CoOpRelayServer? relayServer = null)
     {
         _config = config;
         _registry = registry;
+        _relayServer = relayServer;
     }
 
     public void Start()
@@ -134,6 +136,7 @@ public sealed class CoOpInviteWebServer : IAsyncDisposable
                         host = s.HostHandle,
                         members = s.MemberAccountIds.Count,
                         locked = s.IsLocked,
+                        relayed = _relayServer is not null && _relayServer.TryGetHostTunnel(s.HostAccountId, out _),
                         inGameLink = s.InGameJoinLink,
                         protocolUri = s.ProtocolLaunchUri,
                         shareLink = hostHeader is not null ? $"http://{hostHeader}/join/{s.SessionId}" : BuildShareableWebLink(s.SessionId),
@@ -256,10 +259,13 @@ public sealed class CoOpInviteWebServer : IAsyncDisposable
                 string badge = s.IsLocked
                     ? "<span class=\"badge locked\">Locked</span>"
                     : "<span class=\"badge open\">Open</span>";
+                string relayBadge = _relayServer is not null && _relayServer.TryGetHostTunnel(s.HostAccountId, out _)
+                    ? "<span class=\"badge open\">Relayed</span>"
+                    : "";
                 string joinHref = hostHeader is not null ? $"http://{WebUtility.HtmlEncode(hostHeader)}/join/{safeId}" : $"/join/{safeId}";
                 sb.Append($@"
                 <div class=""item"">
-                  <div><strong>{safeHost}</strong> ({s.MemberAccountIds.Count}/4) {badge}</div>
+                  <div><strong>{safeHost}</strong> ({s.MemberAccountIds.Count}/4) {badge}{relayBadge}</div>
                   <div class=""small"">{WebUtility.HtmlEncode(s.InGameJoinLink)}</div>
                   <div class=""buttons"">
                     <button class=""btn primary"" onclick=""navigator.clipboard.writeText('{WebUtility.HtmlEncode(s.InGameJoinLink)}')"">Copy In-Game Link</button>

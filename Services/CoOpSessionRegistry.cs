@@ -27,7 +27,7 @@ public sealed class CoOpSessionInfo
     /// - Same-LAN / same-WAN-IP clients try InternalListenAddress first, then ListenAddress, then HostPublicIp.
     /// - Remote internet clients try external/public IPs first, then InternalListenAddress as fallback.
     /// </summary>
-    public string[] GetCandidateAddressesForClient(string clientIp)
+    public string[] GetCandidateAddressesForClient(string clientIp, string? serverPublicFallback = null)
     {
         bool sameNetwork = !string.IsNullOrWhiteSpace(clientIp)
             && (string.Equals(clientIp, HostPublicIp, StringComparison.OrdinalIgnoreCase)
@@ -62,6 +62,12 @@ public sealed class CoOpSessionInfo
             if (!IsPrivateIpv4(HostPublicIp) && !IsLoopback(HostPublicIp))
             {
                 AddIfValid(HostPublicIp);
+            }
+            if (!string.IsNullOrWhiteSpace(serverPublicFallback)
+                && !IsPrivateIpv4(serverPublicFallback)
+                && !IsLoopback(serverPublicFallback))
+            {
+                AddIfValid(serverPublicFallback);
             }
             AddIfValid(ListenAddress);
             AddIfValid(InternalListenAddress);

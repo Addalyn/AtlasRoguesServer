@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
 using AtlasRoguesServer.Config;
 using AtlasRoguesServer.Crypto;
 using AtlasRoguesServer.Persistence;
@@ -7,6 +8,7 @@ using AtlasRoguesServer.Services;
 using AtlasRoguesServer.Testing;
 
 bool runSelfTest = HasFlag(args, "--self-test");
+bool runRelayClient = HasFlag(args, "--relay");
 bool runGiveGear = HasFlag(args, "--give-gear");
 bool runClearGear = HasFlag(args, "--clear-gear");
 bool clearAllGear = HasFlag(args, "--all");
@@ -21,6 +23,11 @@ string configPath = GetArgValue(args, "--config")
 Console.WriteLine("============================================================");
 Console.WriteLine($"  Atlas Rogues Server ({RuntimeInformation.OSDescription.Trim()} / {RuntimeInformation.ProcessArchitecture})");
 Console.WriteLine("============================================================");
+
+if (runRelayClient)
+{
+    return await RunCoOpRelayClientAsync(args, headlessMode);
+}
 
 if (runGiveGear)
 {
@@ -65,6 +72,24 @@ if (!string.IsNullOrWhiteSpace(coopWebPortRaw) && int.TryParse(coopWebPortRaw, o
     config.CoOpWebPort = coopWebPort;
 }
 
+string? relayPortRaw = GetArgValue(args, "--relay-port") ?? Environment.GetEnvironmentVariable("ATLAS_RELAY_PORT");
+if (!string.IsNullOrWhiteSpace(relayPortRaw) && int.TryParse(relayPortRaw, out int relayPort))
+{
+    config.CoOpRelayPort = relayPort;
+}
+
+string? relayStartRaw = GetArgValue(args, "--relay-range-start") ?? Environment.GetEnvironmentVariable("ATLAS_RELAY_RANGE_START");
+if (!string.IsNullOrWhiteSpace(relayStartRaw) && int.TryParse(relayStartRaw, out int relayStart))
+{
+    config.CoOpRelayRangeStart = relayStart;
+}
+
+string? relayEndRaw = GetArgValue(args, "--relay-range-end") ?? Environment.GetEnvironmentVariable("ATLAS_RELAY_RANGE_END");
+if (!string.IsNullOrWhiteSpace(relayEndRaw) && int.TryParse(relayEndRaw, out int relayEnd))
+{
+    config.CoOpRelayRangeEnd = relayEnd;
+}
+
 string? dataDirOverride = GetArgValue(args, "--data-dir") ?? Environment.GetEnvironmentVariable("ATLAS_DATA_DIR");
 if (!string.IsNullOrWhiteSpace(dataDirOverride))
 {
@@ -85,6 +110,12 @@ if (!string.IsNullOrWhiteSpace(portOffsetRaw) && int.TryParse(portOffsetRaw, out
     if (config.CoOpWebPort > 0)
     {
         config.CoOpWebPort += portOffset;
+    }
+    if (config.CoOpRelayPort > 0)
+    {
+        config.CoOpRelayPort += portOffset;
+        config.CoOpRelayRangeStart += portOffset;
+        config.CoOpRelayRangeEnd += portOffset;
     }
 }
 
@@ -123,13 +154,15 @@ var runSaveEditor = new RunSaveEditor(gears);
 var coopRegistry = new CoOpSessionRegistry();
 
 await using var monitorServer = new MonitorServer(config, cert);
-await using var lobbyServer = new LobbyServer(config, cert, profiles, missions, gears, coopRegistry, monitorServer);
+await using var relayServer = new CoOpRelayServer(config, cert, profiles);
+await using var lobbyServer = new LobbyServer(config, cert, profiles, missions, gears, coopRegistry, monitorServer, relayServer);
 await using var directoryServer = new DirectoryServer(config, cert, profiles, id => lobbyServer.IsAccountLoggedIn(id, out _));
-await using var coopWebServer = new CoOpInviteWebServer(config, coopRegistry);
+await using var coopWebServer = new CoOpInviteWebServer(config, coopRegistry, relayServer);
 
 directoryServer.Start();
 lobbyServer.Start();
 monitorServer.Start();
+relayServer.Start();
 coopWebServer.Start();
 
 if (runSelfTest)
@@ -233,7 +266,22 @@ Task? consoleTask = headlessMode
                     break;
 
                 case "status":
-                    Console.WriteLine($"[Status] Directory: {directoryServer.ActiveConnectionCount} | Lobby: {lobbyServer.ActiveConnectionCount} | GameServers: {monitorServer.ActiveServerCount} | Matches: {lobbyServer.ActiveMatchCount} | Co-Op: {coopRegistry.ActiveSessions.Count}");
+                    Console.WriteLine($"[Status] Directory: {directoryServer.ActiveConnectionCount} | Lobby: {lobbyServer.ActiveConnectionCount} | GameServers: {monitorServer.ActiveServerCount} | Matches: {lobbyServer.ActiveMatchCount} | Co-Op: {coopRegistry.ActiveSessions.Count} | Relays: {relayServer.ActiveTunnelCount}");
+                    break;
+
+                case "relays":
+                    var tunnels = relayServer.ActiveTunnels;
+                    if (tunnels.Count == 0)
+                    {
+                        Console.WriteLine("[Relays] Geen actieve Co-Op relay-tunnels.");
+                    }
+                    else
+                    {
+                        foreach (var t in tunnels)
+                        {
+                            Console.WriteLine($"  Host={t.Handle} (AccountId={t.AccountId}, IP={t.RemoteAddress}) | Lobby=:{t.PublicLobbyPort}->127.0.0.1:{t.TargetLobbyPort} | Combat=:{t.PublicCombatPort}->127.0.0.1:{t.TargetCombatPort} | Streams={t.ActiveGuestStreamCount}");
+                        }
+                    }
                     break;
 
                 case "players":
@@ -261,7 +309,9 @@ Task? consoleTask = headlessMode
                     {
                         foreach (var s in sessions)
                         {
-                            Console.WriteLine($"  Host={s.HostHandle} | ID={s.SessionId} | Addr={s.ListenAddress}/{s.InternalListenAddress}:{s.ListenPort} | Locked={s.IsLocked} | Members={s.MemberAccountIds.Count}");
+                            bool isRelayed = relayServer.TryGetHostTunnel(s.HostAccountId, out RelayHostTunnel? rt) && rt is not null;
+                            string relayTag = isRelayed ? $" | RELAY=:{rt!.PublicLobbyPort}/:{rt.PublicCombatPort}" : string.Empty;
+                            Console.WriteLine($"  Host={s.HostHandle} | ID={s.SessionId} | Addr={s.ListenAddress}/{s.InternalListenAddress}:{s.ListenPort}{relayTag} | Locked={s.IsLocked} | Members={s.MemberAccountIds.Count}");
                             Console.WriteLine($"    In-game Link : {s.InGameJoinLink}");
                             if (config.CoOpWebPort > 0)
                             {
@@ -299,7 +349,7 @@ Task? consoleTask = headlessMode
 
                 case "help":
                 case "?":
-                    Console.WriteLine("Commando's: status, players, accounts, set-password <user> <pass>, coop, give-gear, clear-gear, test, quit");
+                    Console.WriteLine("Commando's: status, players, accounts, set-password <user> <pass>, coop, relays, give-gear, clear-gear, test, quit");
                     break;
 
                 case "":
@@ -332,6 +382,137 @@ static string? GetArgValue(string[] args, string flag)
 {
     int idx = Array.FindIndex(args, a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
     return idx >= 0 && idx + 1 < args.Length ? args[idx + 1] : null;
+}
+
+static async Task<int> RunCoOpRelayClientAsync(string[] args, bool headlessMode)
+{
+    // Auto-read defaults from AtlasRoguesConfig.local.json / AtlasRoguesConfig.json if present nearby
+    (string? cfgServer, int? cfgDirPort, string? cfgUser, string? cfgPass) = TryReadGameClientConfig(GetArgValue(args, "--game-config"));
+
+    string? serverHost = GetArgValue(args, "--server")
+        ?? Environment.GetEnvironmentVariable("ATLAS_SERVER")
+        ?? cfgServer;
+    string? userName = GetArgValue(args, "--user")
+        ?? Environment.GetEnvironmentVariable("ATLAS_USER")
+        ?? cfgUser;
+    string? password = GetArgValue(args, "--password")
+        ?? Environment.GetEnvironmentVariable("ATLAS_PASSWORD")
+        ?? cfgPass;
+
+    int relayPort = 6095;
+    if (int.TryParse(GetArgValue(args, "--relay-port") ?? Environment.GetEnvironmentVariable("ATLAS_RELAY_PORT"), out int explicitRelayPort) && explicitRelayPort > 0)
+    {
+        relayPort = explicitRelayPort;
+    }
+    else if (int.TryParse(GetArgValue(args, "--port-offset") ?? Environment.GetEnvironmentVariable("ATLAS_PORT_OFFSET"), out int relayOffset))
+    {
+        relayPort += relayOffset;
+    }
+    else if (cfgDirPort.HasValue && cfgDirPort.Value > 0 && cfgDirPort.Value != 6050)
+    {
+        relayPort += cfgDirPort.Value - 6050;
+    }
+
+    int localLobbyPort = int.TryParse(GetArgValue(args, "--local-lobby-port"), out int llp) && llp > 0 ? llp : 6090;
+    int localCombatPort = int.TryParse(GetArgValue(args, "--local-combat-port"), out int lcp) && lcp > 0 ? lcp : 7777;
+    bool useTls = !HasFlag(args, "--no-tls");
+
+    if (!headlessMode)
+    {
+        if (string.IsNullOrWhiteSpace(serverHost))
+        {
+            Console.Write("Server adres (bijv. rouges.evos.live): ");
+            serverHost = Console.ReadLine()?.Trim();
+        }
+        if (string.IsNullOrWhiteSpace(userName))
+        {
+            Console.Write("PlatformUserName (zelfde als in AtlasRoguesConfig.json): ");
+            userName = Console.ReadLine()?.Trim();
+        }
+        if (string.IsNullOrEmpty(password))
+        {
+            Console.Write("PlatformPassword: ");
+            password = Console.ReadLine()?.Trim() ?? string.Empty;
+        }
+    }
+
+    if (string.IsNullOrWhiteSpace(serverHost) || string.IsNullOrWhiteSpace(userName))
+    {
+        Console.WriteLine("Gebruik: AtlasRoguesServer --relay --server <host> --user <username> --password <password> [--relay-port 6095] [--port-offset N] [--no-tls]");
+        return 1;
+    }
+
+    using var cts = new CancellationTokenSource();
+    Console.CancelKeyPress += (_, e) =>
+    {
+        e.Cancel = true;
+        cts.Cancel();
+    };
+    using PosixSignalRegistration? sigTerm = !OperatingSystem.IsWindows()
+        ? PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx => { ctx.Cancel = true; cts.Cancel(); })
+        : null;
+
+    var client = new CoOpRelayClient(new CoOpRelayClientOptions
+    {
+        ServerHost = serverHost,
+        RelayPort = relayPort,
+        UseTls = useTls,
+        UserName = userName,
+        Password = password ?? string.Empty,
+        LocalLobbyPort = localLobbyPort,
+        LocalCombatPort = localCombatPort,
+        AutoReconnect = true
+    });
+
+    await client.RunAsync(cts.Token);
+    return 0;
+}
+
+static (string? Server, int? DirPort, string? User, string? Pass) TryReadGameClientConfig(string? explicitPath)
+{
+    var candidates = new List<string>();
+    if (!string.IsNullOrWhiteSpace(explicitPath))
+    {
+        candidates.Add(explicitPath);
+    }
+    string cwd = Directory.GetCurrentDirectory();
+    string exeDir = AppContext.BaseDirectory;
+    foreach (string root in new[] { cwd, exeDir })
+    {
+        candidates.Add(Path.Combine(root, "AtlasRoguesConfig.local.json"));
+        candidates.Add(Path.Combine(root, "AtlasRoguesConfig.json"));
+        candidates.Add(Path.Combine(root, "Config", "AtlasRoguesConfig.local.json"));
+        candidates.Add(Path.Combine(root, "Config", "AtlasRoguesConfig.json"));
+        candidates.Add(Path.Combine(root, "..", "Config", "AtlasRoguesConfig.local.json"));
+        candidates.Add(Path.Combine(root, "..", "Config", "AtlasRoguesConfig.json"));
+    }
+
+    string? server = null;
+    int? dirPort = null;
+    string? user = null;
+    string? pass = null;
+
+    // Read base config first, then .local.json overrides
+    foreach (string path in candidates.Distinct(StringComparer.OrdinalIgnoreCase).Reverse())
+    {
+        if (!File.Exists(path)) continue;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(path));
+            JsonElement root = doc.RootElement;
+            if (root.TryGetProperty("DirectoryServerAddress", out JsonElement sEl) && sEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(sEl.GetString()))
+                server = sEl.GetString();
+            if (root.TryGetProperty("DirectoryServerPort", out JsonElement pEl) && pEl.TryGetInt32(out int dp))
+                dirPort = dp;
+            if (root.TryGetProperty("PlatformUserName", out JsonElement uEl) && uEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(uEl.GetString()))
+                user = uEl.GetString();
+            if (root.TryGetProperty("PlatformPassword", out JsonElement pwEl) && pwEl.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(pwEl.GetString()))
+                pass = pwEl.GetString();
+        }
+        catch { }
+    }
+
+    return (server, dirPort, user, pass);
 }
 
 static void PrintGearInjectionResults(List<RunGearInjectionResult> results)

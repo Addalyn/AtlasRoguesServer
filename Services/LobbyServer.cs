@@ -21,6 +21,7 @@ public sealed class LobbyServer : IAsyncDisposable
     private readonly GearCatalog _gears;
     private readonly CoOpSessionRegistry _coopSessions;
     private readonly MonitorServer _monitorServer;
+    private readonly CoOpRelayServer? _relayServer;
     private readonly WebSocketServerHost _host;
 
     private readonly ConcurrentDictionary<int, LobbySessionInfoDto> _sessionsByConnId = new();
@@ -58,7 +59,8 @@ public sealed class LobbyServer : IAsyncDisposable
         MissionCatalog missions,
         GearCatalog gears,
         CoOpSessionRegistry coopSessions,
-        MonitorServer monitorServer)
+        MonitorServer monitorServer,
+        CoOpRelayServer? relayServer = null)
     {
         _config = config;
         _profiles = profiles;
@@ -66,6 +68,7 @@ public sealed class LobbyServer : IAsyncDisposable
         _gears = gears;
         _coopSessions = coopSessions;
         _monitorServer = monitorServer;
+        _relayServer = relayServer;
 
         _monitorServer.OnLaunchGameResponse += HandleMonitorLaunchGameResponseAsync;
         _monitorServer.OnGameServerStatusChanged += HandleMonitorGameStatusChangedAsync;
@@ -1053,10 +1056,21 @@ public sealed class LobbyServer : IAsyncDisposable
         Console.WriteLine($"[Lobby] -> Match LAUNCHED op {match.GameInfo.GameServerAddress}! Stuur GameInfo + GameStatus(Launched) naar {participants.Count} speler(s): {string.Join(", ", participants.Select(p => $"'{p.Handle}'"))}");
 
         // Send tailored GameInfoNotification per participant:
-        // If Host reported a private LAN IP (e.g. 192.168.0.153:7777 because UPnP was off),
-        // remote WAN Co-Op guests receive Host's public IP + same port so they can reach Host's forwarded port!
+        // 1) If Host has an active CoOpRelayServer tunnel, route all Guests through server's public combat relay port
+        //    (zero port forwarding required on Host!).
+        // 2) Otherwise, if Host reported a private LAN IP (e.g. 192.168.0.153:7777 because UPnP was off),
+        //    remote WAN Co-Op guests receive Host's public IP + same port so they can reach Host's forwarded port!
         string hostPublicIp = ExtractIp(match.OwnerConnection.ForwardedForAddress ?? match.OwnerConnection.RemoteAddress);
         SplitHostPort(match.GameInfo.GameServerAddress, out string reportedHostIp, out string reportedPort);
+
+        RelayHostTunnel? relayTunnel = null;
+        if (_relayServer is not null && _relayServer.TryGetHostTunnel(match.OwnerConnection.AccountId, out relayTunnel) && relayTunnel is not null)
+        {
+            if (int.TryParse(reportedPort, out int parsedCombatPort) && parsedCombatPort > 0)
+            {
+                _relayServer.UpdateTargetCombatPort(match.OwnerConnection.AccountId, parsedCombatPort);
+            }
+        }
 
         foreach (ClientConnection participant in participants)
         {
@@ -1070,21 +1084,36 @@ public sealed class LobbyServer : IAsyncDisposable
             if (player is null) continue;
 
             LobbyGameInfoDto gameInfoToSend = match.GameInfo;
-            string participantIp = ExtractIp(participant.ForwardedForAddress ?? participant.RemoteAddress);
-            bool isRemoteGuest = participant.ConnectionId != match.OwnerConnection.ConnectionId
-                && !string.Equals(participantIp, hostPublicIp, StringComparison.OrdinalIgnoreCase)
-                && !CoOpSessionInfo.IsLoopback(participantIp)
-                && !CoOpSessionInfo.IsPrivateIpv4(participantIp);
+            bool isGuest = participant.ConnectionId != match.OwnerConnection.ConnectionId;
 
-            if (isRemoteGuest
-                && !string.IsNullOrEmpty(reportedPort)
-                && (CoOpSessionInfo.IsPrivateIpv4(reportedHostIp) || CoOpSessionInfo.IsLoopback(reportedHostIp))
-                && !string.IsNullOrEmpty(hostPublicIp)
-                && !CoOpSessionInfo.IsPrivateIpv4(hostPublicIp)
-                && !CoOpSessionInfo.IsLoopback(hostPublicIp))
+            if (isGuest && relayTunnel is not null)
             {
-                gameInfoToSend = CloneGameInfoWithAddress(match.GameInfo, $"{hostPublicIp}:{reportedPort}");
-                Console.WriteLine($"[Lobby] -> Co-Op WAN adres voor gast '{participant.Handle}': {gameInfoToSend.GameServerAddress}");
+                string relayHost = ResolveRelayHostForClient(participant);
+                gameInfoToSend = CloneGameInfoWithAddress(match.GameInfo, $"{relayHost}:{relayTunnel.PublicCombatPort}");
+                Console.WriteLine($"[Lobby] -> Co-Op RELAY combat adres voor gast '{participant.Handle}': {gameInfoToSend.GameServerAddress} (-> host 127.0.0.1:{relayTunnel.TargetCombatPort})");
+            }
+            else
+            {
+                string participantIp = ExtractIp(participant.ForwardedForAddress ?? participant.RemoteAddress);
+                bool isRemoteGuest = isGuest
+                    && !string.Equals(participantIp, hostPublicIp, StringComparison.OrdinalIgnoreCase)
+                    && !CoOpSessionInfo.IsLoopback(participantIp)
+                    && !CoOpSessionInfo.IsPrivateIpv4(participantIp);
+
+                if (isRemoteGuest
+                    && !string.IsNullOrEmpty(reportedPort)
+                    && (CoOpSessionInfo.IsPrivateIpv4(reportedHostIp) || CoOpSessionInfo.IsLoopback(reportedHostIp)))
+                {
+                    string? wanTarget = !string.IsNullOrEmpty(hostPublicIp) && !CoOpSessionInfo.IsPrivateIpv4(hostPublicIp) && !CoOpSessionInfo.IsLoopback(hostPublicIp)
+                        ? hostPublicIp
+                        : (!string.IsNullOrWhiteSpace(_config.PublicHostname) ? _config.PublicHostname.Trim() : null);
+
+                    if (!string.IsNullOrEmpty(wanTarget))
+                    {
+                        gameInfoToSend = CloneGameInfoWithAddress(match.GameInfo, $"{wanTarget}:{reportedPort}");
+                        Console.WriteLine($"[Lobby] -> Co-Op WAN adres voor gast '{participant.Handle}': {gameInfoToSend.GameServerAddress}");
+                    }
+                }
             }
 
             await participant.SendMessageAsync(
@@ -1692,6 +1721,13 @@ public sealed class LobbyServer : IAsyncDisposable
         Console.WriteLine($"[CoOp] Sessie '{sessionId}' registratie={(created ? "OK" : "BESTAAT_AL")} host='{conn.Handle}' ({effectiveListenAddress} / lan={effectiveInternalAddress} / wan={hostPublicIp} : {listenPort})");
         if (created)
         {
+            if (_relayServer is not null && _relayServer.TryGetHostTunnel(conn.AccountId, out RelayHostTunnel? relayTunnel) && relayTunnel is not null)
+            {
+                ushort actualLobbyPort = unchecked((ushort)listenPort);
+                _relayServer.UpdateTargetLobbyPort(conn.AccountId, actualLobbyPort);
+                string relayHost = ResolveRelayHostForClient(conn);
+                Console.WriteLine($"[CoOp]   Relay Tunnel ACTIEF: {relayHost}:{relayTunnel.PublicLobbyPort} -> host 127.0.0.1:{actualLobbyPort} (Combat :{relayTunnel.PublicCombatPort})");
+            }
             Console.WriteLine($"[CoOp]   In-game Paste Link : {session.InGameJoinLink}");
             if (_config.CoOpWebPort > 0)
             {
@@ -1727,9 +1763,24 @@ public sealed class LobbyServer : IAsyncDisposable
             }
 
             string clientIp = ExtractIp(conn.ForwardedForAddress ?? conn.RemoteAddress);
-            string[] addresses = session.GetCandidateAddressesForClient(clientIp);
+            string[] addresses;
+            short effectivePort;
 
-            Console.WriteLine($"[CoOp] '{conn.Handle}' (IP={clientIp}) joint sessie '{session.SessionId}' -> [{string.Join(", ", addresses)}]:{session.ListenPort}");
+            if (_relayServer is not null && _relayServer.TryGetHostTunnel(session.HostAccountId, out RelayHostTunnel? relayTunnel) && relayTunnel is not null)
+            {
+                _relayServer.UpdateTargetLobbyPort(session.HostAccountId, unchecked((ushort)session.ListenPort));
+                string relayHost = ResolveRelayHostForClient(conn);
+                addresses = new[] { relayHost };
+                effectivePort = (short)relayTunnel.PublicLobbyPort;
+                Console.WriteLine($"[CoOp] '{conn.Handle}' (IP={clientIp}) joint sessie '{session.SessionId}' via RELAY -> [{relayHost}]:{effectivePort} (-> host 127.0.0.1:{relayTunnel.TargetLobbyPort})");
+            }
+            else
+            {
+                string? publicFallback = !string.IsNullOrWhiteSpace(_config.PublicHostname) ? _config.PublicHostname.Trim() : null;
+                addresses = session.GetCandidateAddressesForClient(clientIp, publicFallback);
+                effectivePort = session.ListenPort;
+                Console.WriteLine($"[CoOp] '{conn.Handle}' (IP={clientIp}) joint sessie '{session.SessionId}' -> [{string.Join(", ", addresses)}]:{effectivePort}");
+            }
 
             await conn.SendMessageAsync(
                 InsightMessageType.JoinCoOpSessionResponse,
@@ -1740,7 +1791,7 @@ public sealed class LobbyServer : IAsyncDisposable
                     w.Write(session.SessionId);
                     w.Write(addresses.Length);
                     foreach (string addr in addresses) w.Write(addr);
-                    w.Write(session.ListenPort);
+                    w.Write(effectivePort);
                 },
                 ct).ConfigureAwait(false);
             return;
@@ -2018,6 +2069,20 @@ public sealed class LobbyServer : IAsyncDisposable
 
     private PlayerProfile GetProfileFor(ClientConnection conn) =>
         _profiles.GetOrCreateProfile(conn.AccountId, conn.UserName, conn.Handle, conn.LanguageCode);
+
+    private string ResolveRelayHostForClient(ClientConnection conn)
+    {
+        string clientIp = ExtractIp(conn.ForwardedForAddress ?? conn.RemoteAddress);
+        if (CoOpSessionInfo.IsLoopback(clientIp))
+        {
+            return "127.0.0.1";
+        }
+        if (!string.IsNullOrWhiteSpace(_config.PublicHostname))
+        {
+            return _config.PublicHostname.Trim();
+        }
+        return conn.ResolveAdvertisedHost(_config.AdvertisedLobbyAddress);
+    }
 
     private static string ExtractIp(string remoteEndPoint)
     {
