@@ -41,7 +41,7 @@ public sealed class CoOpInviteWebServer : IAsyncDisposable
         _listener.Start();
 
         string displayHost = GetPublicHostDisplay();
-        Console.WriteLine($"[CoOpWeb] Co-Op invite link server luistert op http://{displayHost}:{_config.CoOpWebPort}/ (GET /join/<guid>, /api/sessions)");
+        Console.WriteLine($"[CoOpWeb] Co-Op invite link server luistert op http://{displayHost}:{_config.CoOpWebPort}/ (GET /join/<guid>, /join/api.json, /api/sessions)");
 
         _acceptTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
     }
@@ -107,9 +107,16 @@ public sealed class CoOpInviteWebServer : IAsyncDisposable
                 string requestText = Encoding.UTF8.GetString(buf, 0, bytesRead);
                 string firstLine = requestText.Split("\r\n", StringSplitOptions.None)[0];
                 string[] parts = firstLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                string method = parts.Length >= 1 ? parts[0] : "GET";
                 string path = parts.Length >= 2 ? parts[1] : "/";
                 int queryIdx = path.IndexOf('?');
                 if (queryIdx >= 0) path = path[..queryIdx];
+
+                if (method.Equals("OPTIONS", StringComparison.OrdinalIgnoreCase))
+                {
+                    await WriteResponseAsync(stream, "204 No Content", "text/plain; charset=utf-8", string.Empty, ct, cors: true).ConfigureAwait(false);
+                    return;
+                }
 
                 string? hostHeader = null;
                 foreach (string line in requestText.Split("\r\n"))
@@ -121,43 +128,111 @@ public sealed class CoOpInviteWebServer : IAsyncDisposable
                     }
                 }
 
-                if (path.Equals("/health", StringComparison.OrdinalIgnoreCase))
+                if (path.Equals("/health", StringComparison.OrdinalIgnoreCase)
+                    || path.Equals("/join/health", StringComparison.OrdinalIgnoreCase))
                 {
                     string json = JsonSerializer.Serialize(new { status = "ok", activeCoOpSessions = _registry.ActiveSessions.Count });
-                    await WriteResponseAsync(stream, "200 OK", "application/json; charset=utf-8", json, ct).ConfigureAwait(false);
+                    await WriteResponseAsync(stream, "200 OK", "application/json; charset=utf-8", json, ct, cors: true).ConfigureAwait(false);
                     return;
                 }
 
-                if (path.Equals("/api/sessions", StringComparison.OrdinalIgnoreCase))
+                if (path.Equals("/join/api.json", StringComparison.OrdinalIgnoreCase)
+                    || path.Equals("/api.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    var sessionList = _registry.ActiveSessions
+                        .OrderByDescending(s => s.CreatedUtc)
+                        .Select(s =>
+                        {
+                            string joinUrl = _config.BuildCoOpJoinLink(s.SessionId);
+                            return new
+                            {
+                                sessionId = s.SessionId,
+                                host = s.HostHandle,
+                                players = s.MemberAccountIds.Count,
+                                maxPlayers = 4,
+                                locked = s.IsLocked,
+                                canReconnect = !s.IsLocked || _config.AllowRejoinLockedCoOpSessions,
+                                status = s.IsLocked ? (_config.AllowRejoinLockedCoOpSessions ? "in_progress" : "locked") : "open",
+                                relayed = _relayServer is not null && _relayServer.TryGetHostTunnel(s.HostAccountId, out _),
+                                joinUrl,
+                                inGameLink = joinUrl,
+                                protocolUri = s.ProtocolLaunchUri,
+                                shareLink = hostHeader is not null ? $"http://{hostHeader}/join/{s.SessionId}" : BuildShareableWebLink(s.SessionId),
+                                createdUtc = s.CreatedUtc
+                            };
+                        })
+                        .ToList();
+
+                    string json = JsonSerializer.Serialize(new
+                    {
+                        updatedUtc = DateTime.UtcNow,
+                        count = sessionList.Count,
+                        sessions = sessionList
+                    }, new JsonSerializerOptions { WriteIndented = true });
+                    await WriteResponseAsync(stream, "200 OK", "application/json; charset=utf-8", json, ct, cors: true).ConfigureAwait(false);
+                    return;
+                }
+
+                if (path.Equals("/api/sessions", StringComparison.OrdinalIgnoreCase)
+                    || path.Equals("/join/api/sessions", StringComparison.OrdinalIgnoreCase))
                 {
                     var sessions = _registry.ActiveSessions.Select(s => new
                     {
                         sessionId = s.SessionId,
                         host = s.HostHandle,
                         members = s.MemberAccountIds.Count,
+                        maxPlayers = 4,
                         locked = s.IsLocked,
+                        canReconnect = !s.IsLocked || _config.AllowRejoinLockedCoOpSessions,
+                        status = s.IsLocked ? (_config.AllowRejoinLockedCoOpSessions ? "in_progress" : "locked") : "open",
                         relayed = _relayServer is not null && _relayServer.TryGetHostTunnel(s.HostAccountId, out _),
-                        inGameLink = s.InGameJoinLink,
+                        inGameLink = _config.BuildCoOpJoinLink(s.SessionId),
                         protocolUri = s.ProtocolLaunchUri,
                         shareLink = hostHeader is not null ? $"http://{hostHeader}/join/{s.SessionId}" : BuildShareableWebLink(s.SessionId),
                         createdUtc = s.CreatedUtc
                     });
                     string json = JsonSerializer.Serialize(sessions, new JsonSerializerOptions { WriteIndented = true });
-                    await WriteResponseAsync(stream, "200 OK", "application/json; charset=utf-8", json, ct).ConfigureAwait(false);
+                    await WriteResponseAsync(stream, "200 OK", "application/json; charset=utf-8", json, ct, cors: true).ConfigureAwait(false);
+                    return;
+                }
+
+                if (path.Equals("/join", StringComparison.OrdinalIgnoreCase))
+                {
+                    byte[] redirectBytes = Encoding.ASCII.GetBytes("HTTP/1.1 302 Found\r\nLocation: /join/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(redirectBytes, ct).ConfigureAwait(false);
+                    await stream.FlushAsync(ct).ConfigureAwait(false);
                     return;
                 }
 
                 if (path.StartsWith("/join/", StringComparison.OrdinalIgnoreCase))
                 {
                     string rawId = Uri.UnescapeDataString(path[6..]).Trim('/');
-                    string html = BuildJoinPageHtml(rawId, hostHeader);
-                    string status = _registry.TryGet(rawId, out _) ? "200 OK" : "404 Not Found";
-                    await WriteResponseAsync(stream, status, "text/html; charset=utf-8", html, ct).ConfigureAwait(false);
-                    return;
+                    if (!string.IsNullOrEmpty(rawId))
+                    {
+                        string html = BuildJoinPageHtml(rawId);
+                        string status = _registry.TryGet(rawId, out _) ? "200 OK" : "404 Not Found";
+                        await WriteResponseAsync(stream, status, "text/html; charset=utf-8", html, ct).ConfigureAwait(false);
+                        return;
+                    }
+                }
+                else
+                {
+                    // Also handle reverse proxies that strip the "/join/" prefix (e.g. proxy_pass http://127.0.0.1:6080/;)
+                    // so requests to http://rouges.evos.live/join/<guid> arriving as GET /<guid> still render the invite page!
+                    string stripped = Uri.UnescapeDataString(path.Trim('/'));
+                    if (!string.IsNullOrEmpty(stripped)
+                        && !stripped.Contains('/')
+                        && (Guid.TryParse(stripped, out _) || _registry.TryGet(stripped, out _)))
+                    {
+                        string html = BuildJoinPageHtml(stripped);
+                        string status = _registry.TryGet(stripped, out _) ? "200 OK" : "404 Not Found";
+                        await WriteResponseAsync(stream, status, "text/html; charset=utf-8", html, ct).ConfigureAwait(false);
+                        return;
+                    }
                 }
 
-                // Default "/" -> active Co-Op sessions directory
-                string indexHtml = BuildIndexPageHtml(hostHeader);
+                // Default "/" or "/join/" -> active Co-Op sessions directory
+                string indexHtml = BuildIndexPageHtml();
                 await WriteResponseAsync(stream, "200 OK", "text/html; charset=utf-8", indexHtml, ct).ConfigureAwait(false);
             }
         }
@@ -167,23 +242,23 @@ public sealed class CoOpInviteWebServer : IAsyncDisposable
         }
     }
 
-    private string BuildJoinPageHtml(string sessionId, string? hostHeader)
+    private string BuildJoinPageHtml(string sessionId)
     {
         bool exists = _registry.TryGet(sessionId, out CoOpSessionInfo? session) && session is not null;
         string safeId = WebUtility.HtmlEncode(sessionId);
-        string inGameLink = $"https://atlasrogues.com/join/{safeId}";
+        string inGameLink = WebUtility.HtmlEncode(_config.BuildCoOpJoinLink(sessionId));
         string protocolUri = $"atlasrogues://game/155/region/live/{safeId}";
         string statusBadge = !exists
             ? "<span class=\"badge closed\">Session Not Found / Closed</span>"
             : session!.IsLocked
-                ? "<span class=\"badge locked\">In Progress (Locked)</span>"
+                ? "<span class=\"badge locked\">In Progress — Reconnect Allowed</span>"
                 : "<span class=\"badge open\">Open — Ready to Join</span>";
 
         string hostLine = exists
             ? $"<p><strong>Host:</strong> {WebUtility.HtmlEncode(session!.HostHandle)} &nbsp;|&nbsp; <strong>Players:</strong> {session.MemberAccountIds.Count}/4</p>"
             : "<p>This Co-Op session is no longer active. Ask the host to start or continue their Co-Op run and share a new link.</p>";
 
-        string actions = exists && !session!.IsLocked
+        string actions = exists
             ? $@"
                 <div class=""code-box"" id=""linkBox"">{inGameLink}</div>
                 <div class=""buttons"">
@@ -197,7 +272,7 @@ public sealed class CoOpInviteWebServer : IAsyncDisposable
                 </details>"
             : "";
 
-        string backHref = hostHeader is not null ? $"http://{WebUtility.HtmlEncode(hostHeader)}/" : "/";
+        const string backHref = "./";
         return $@"<!DOCTYPE html>
 <html lang=""en"">
 <head>
@@ -242,7 +317,7 @@ public sealed class CoOpInviteWebServer : IAsyncDisposable
 </html>";
     }
 
-    private string BuildIndexPageHtml(string? hostHeader)
+    private string BuildIndexPageHtml()
     {
         var sessions = _registry.ActiveSessions.OrderByDescending(s => s.CreatedUtc).ToList();
         var sb = new StringBuilder();
@@ -262,13 +337,14 @@ public sealed class CoOpInviteWebServer : IAsyncDisposable
                 string relayBadge = _relayServer is not null && _relayServer.TryGetHostTunnel(s.HostAccountId, out _)
                     ? "<span class=\"badge open\">Relayed</span>"
                     : "";
-                string joinHref = hostHeader is not null ? $"http://{WebUtility.HtmlEncode(hostHeader)}/join/{safeId}" : $"/join/{safeId}";
+                string inGameLink = _config.BuildCoOpJoinLink(s.SessionId);
+                string joinHref = safeId;
                 sb.Append($@"
                 <div class=""item"">
                   <div><strong>{safeHost}</strong> ({s.MemberAccountIds.Count}/4) {badge}{relayBadge}</div>
-                  <div class=""small"">{WebUtility.HtmlEncode(s.InGameJoinLink)}</div>
+                  <div class=""small"">{WebUtility.HtmlEncode(inGameLink)}</div>
                   <div class=""buttons"">
-                    <button class=""btn primary"" onclick=""navigator.clipboard.writeText('{WebUtility.HtmlEncode(s.InGameJoinLink)}')"">Copy In-Game Link</button>
+                    <button class=""btn primary"" onclick=""navigator.clipboard.writeText('{WebUtility.HtmlEncode(inGameLink)}')"">Copy In-Game Link</button>
                     <a class=""btn secondary"" href=""{joinHref}"">Invite Page</a>
                   </div>
                 </div>");
@@ -306,13 +382,19 @@ public sealed class CoOpInviteWebServer : IAsyncDisposable
 </html>";
     }
 
-    private static async Task WriteResponseAsync(NetworkStream stream, string status, string contentType, string body, CancellationToken ct)
+    private static async Task WriteResponseAsync(NetworkStream stream, string status, string contentType, string body, CancellationToken ct, bool cors = false)
     {
         byte[] bodyBytes = Encoding.UTF8.GetBytes(body);
-        string header = $"HTTP/1.1 {status}\r\nContent-Type: {contentType}\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
+        string extraHeaders = cors
+            ? "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nCache-Control: no-store, max-age=0\r\n"
+            : string.Empty;
+        string header = $"HTTP/1.1 {status}\r\nContent-Type: {contentType}\r\n{extraHeaders}Content-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
         byte[] headerBytes = Encoding.ASCII.GetBytes(header);
         await stream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
-        await stream.WriteAsync(bodyBytes, ct).ConfigureAwait(false);
+        if (bodyBytes.Length > 0)
+        {
+            await stream.WriteAsync(bodyBytes, ct).ConfigureAwait(false);
+        }
         await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 

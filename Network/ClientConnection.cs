@@ -21,6 +21,9 @@ public sealed class ClientConnection : IDisposable
     public string UserName { get; set; } = string.Empty;
     public string LanguageCode { get; set; } = "en";
     public bool IsRegistered { get; set; }
+    public DateTime LastActivityUtc { get; private set; } = DateTime.UtcNow;
+
+    public void TouchActivity() => LastActivityUtc = DateTime.UtcNow;
 
     public ClientConnection(
         int connectionId,
@@ -89,6 +92,7 @@ public sealed class ClientConnection : IDisposable
                     WebSocketMessageType.Binary,
                     endOfMessage: true,
                     cancellationToken).ConfigureAwait(false);
+                TouchActivity();
             }
         }
         finally

@@ -85,9 +85,9 @@ AtlasRoguesServer/
 
 ## 4. Critical Protocol & Transport Invariants (Do Not Break!)
 
-1. **WebSocket Keep-Alive MUST stay disabled (`Timeout.InfiniteTimeSpan`)**:
-   - In `Network/WebSocketServerHost.cs`, `WebSocket.CreateFromStream` uses `keepAliveInterval: Timeout.InfiniteTimeSpan`.
-   - Atlas Rogues uses a 2018 `Ninja.WebSockets` / `Mirror.Websocket` client that drops idle sockets (especially `MonitorGameServerSessionManager`, which only heartbeats every 20 minutes) if .NET sends unsolicited RFC 6455 Ping frames.
+1. **WebSocket Keep-Alive MUST stay disabled (`Timeout.InfiniteTimeSpan`), while OS-level TCP Keep-Alive MUST stay enabled**:
+   - In `Network/WebSocketServerHost.cs`, `WebSocket.CreateFromStream` uses `keepAliveInterval: Timeout.InfiniteTimeSpan` because Atlas Rogues' 2018 `Ninja.WebSockets` client drops idle sockets on unsolicited RFC 6455 Ping frames.
+   - Instead, `ConfigureTcpKeepAlive` enables Layer-4 OS TCP Keep-Alive (`KeepAlive=true`, `15s` idle / `3s` interval / `3` retries) on `TcpClient.Client` so NAT/CGNAT/firewalls never drop idle Lobby/Monitor connections during 10–30 min boss fights (like Omni Stronghold) and half-open zombie sockets are cleaned up in ~24s.
 2. **Subprotocol & Framing**:
    - Client requests `Sec-WebSocket-Protocol: binary` — server must negotiate `binary`.
    - Every binary frame starts with `[Int16 msgType][Int32 callbackId]`.

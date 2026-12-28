@@ -677,6 +677,7 @@ public sealed class ActiveMatchSession
     public required LobbyTeamInfoDto TeamInfo { get; init; }
     public Dictionary<int, ClientConnection> ParticipantConnections { get; } = new();
     public Dictionary<long, LobbySessionInfoDto> SessionInfoByAccountId { get; } = new();
+    public HashSet<long> SelfUpdatedAccountIds { get; } = new();
     public bool LaunchRequested { get; set; }
     public int NextPlayerId { get; set; } = 2;
 }

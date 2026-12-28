@@ -9,6 +9,7 @@
     <RootNamespace>AtlasRoguesServer</RootNamespace>
     <UseAppHost>true</UseAppHost>
     <RuntimeIdentifiers>win-x64;linux-x64;linux-arm64</RuntimeIdentifiers>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tools\**</DefaultItemExcludes>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(RuntimeIdentifier)' != ''">

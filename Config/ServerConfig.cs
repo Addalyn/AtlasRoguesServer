@@ -23,6 +23,8 @@ public sealed class ServerConfig
 
     public int CoOpWebPort { get; set; } = 6080;
 
+    public string CoOpJoinBaseUrl { get; set; } = "http://rouges.evos.live/join/";
+
     public int CoOpRelayPort { get; set; } = 6095;
 
     public int CoOpRelayRangeStart { get; set; } = 16100;
@@ -38,6 +40,18 @@ public sealed class ServerConfig
     public string CertificatePassword { get; set; } = "atlasrogues-local";
 
     public string DataDirectory { get; set; } = "data";
+
+    public string BuildCoOpJoinLink(string sessionId)
+    {
+        string prefix = string.IsNullOrWhiteSpace(CoOpJoinBaseUrl)
+            ? "http://rouges.evos.live/join/"
+            : CoOpJoinBaseUrl.Trim();
+        if (!prefix.EndsWith('/'))
+        {
+            prefix += "/";
+        }
+        return $"{prefix}{sessionId}";
+    }
 
     public static string NormalizeConfigPath(string path, string baseDirectory)
     {
@@ -67,6 +81,8 @@ public sealed class ServerConfig
     public bool RequirePassword { get; set; } = true;
 
     public bool AllowAutoRegisterNewAccounts { get; set; } = true;
+
+    public bool AllowRejoinLockedCoOpSessions { get; set; } = true;
 
     public bool VerbosePacketLogging { get; set; } = true;
 

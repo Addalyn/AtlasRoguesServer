@@ -17,9 +17,30 @@ public sealed class CoOpSessionInfo
     public bool IsLocked { get; set; }
     public DateTime CreatedUtc { get; init; } = DateTime.UtcNow;
     public HashSet<long> MemberAccountIds { get; } = new();
+    public HashSet<long> KnownMemberAccountIds { get; } = new();
 
-    public string InGameJoinLink => $"https://atlasrogues.com/join/{SessionId}";
+    public string JoinBaseUrl { get; init; } = "http://rouges.evos.live/join/";
+    public string InGameJoinLink => $"{(JoinBaseUrl.EndsWith('/') ? JoinBaseUrl : JoinBaseUrl + "/")}{SessionId}";
     public string ProtocolLaunchUri => $"atlasrogues://game/155/region/live/{SessionId}";
+
+    public bool CanJoinOrReconnect(long accountId, bool allowRejoinLockedByLink)
+    {
+        if (!IsLocked)
+        {
+            return true;
+        }
+
+        lock (MemberAccountIds)
+        {
+            if (KnownMemberAccountIds.Contains(accountId) || MemberAccountIds.Contains(accountId))
+            {
+                return true;
+            }
+
+            // Allow a friend with the private GUID link to reconnect/drop-in if a slot (< 4) is open.
+            return allowRejoinLockedByLink && MemberAccountIds.Count < 4;
+        }
+    }
 
     /// <summary>
     /// Builds an ordered list of candidate host IPs for a joining client.
@@ -187,6 +208,18 @@ public sealed class CoOpSessionRegistry
     {
         string normalized = NormalizeSessionId(sessionId);
         if (_sessions.TryGetValue(normalized, out CoOpSessionInfo? session))
+        {
+            lock (session.MemberAccountIds)
+            {
+                session.MemberAccountIds.Remove(accountId);
+            }
+        }
+    }
+
+    public void RemoveActiveMemberFromAllSessions(long accountId)
+    {
+        if (accountId == 0) return;
+        foreach (CoOpSessionInfo session in _sessions.Values)
         {
             lock (session.MemberAccountIds)
             {

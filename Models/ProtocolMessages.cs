@@ -245,7 +245,18 @@ public static class ProtocolWriters
 
         w.Write(devServerUrl);  // DevServerConnectionUrl -> triggers client's built-in ServerGameManager!
         w.Write(devServerPort); // DevServerConnectionPort
-        w.Write(false);         // LocalizedFailure == null
+        if (success)
+        {
+            w.Write(false);     // LocalizedFailure == null
+        }
+        else
+        {
+            // Non-null LocalizedFailure ensures ClientGameManager.HandleConnectedToLobbyServer enters its failure path cleanly.
+            w.Write(true);
+            w.Write("FailedToConnectToLobbyServer");
+            w.Write("Frontend");
+            w.Write(0);         // ArgumentsAsBinaryData count = 0
+        }
     }
 
     public static void WriteCurrencyWallet(MirrorBinaryWriter w, PlayerProfile profile)

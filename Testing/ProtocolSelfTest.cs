@@ -683,7 +683,10 @@ public static class ProtocolSelfTest
                 Assert(!r.ReadBoolean(), "Dup LobbyStatus null");
                 _ = r.ReadString();
                 _ = r.ReadInt16();
-                Assert(!r.ReadBoolean(), "Dup LocalizedFailure null");
+                Assert(r.ReadBoolean(), "Dup LocalizedFailure should be present on failed RegisterGameClientResponse");
+                Assert(r.ReadString() == "FailedToConnectToLobbyServer", "Dup LocalizedFailure term");
+                Assert(r.ReadString() == "Frontend", "Dup LocalizedFailure context");
+                Assert(r.ReadInt32() == 0, "Dup LocalizedFailure args count");
                 Assert(r.Remaining == 0, "Dup RegisterGameClientResponse trailing bytes");
             }
             Console.WriteLine("[PASS] Duplicate login blocked on both DirectoryServer and LobbyServer (Player 1 unaffected)");
@@ -888,10 +891,11 @@ public static class ProtocolSelfTest
                 Assert(r.ReadBoolean(), "Same-host Continue Co-Op re-register should succeed!");
             }
 
-            // Joining with full https://atlasrogues.com/join/<GUID> link must resolve cleanly
+            // Joining with full configured Co-Op join link must resolve cleanly
+            string expectedJoinLink = config.BuildCoOpJoinLink(generatedGuid);
             await SendBinaryAsync(lobbyWs, InsightFrame.BuildClientRequest(InsightMessageType.JoinCoOpSessionRequest, 42, 0, w =>
             {
-                w.Write($"https://atlasrogues.com/join/{generatedGuid}");
+                w.Write(expectedJoinLink);
             }), ct);
             using (var r = new MirrorBinaryReader(await ReceiveBinaryAsync(lobbyWs, ct)))
             {
@@ -906,21 +910,54 @@ public static class ProtocolSelfTest
                 Assert(r.Remaining == 0, "Full-link CoOp join trailing bytes");
             }
 
-            // Verify CoOpInviteWebServer HTTP endpoints
+            // Lock the session (as happens when Host starts the run via OnRunFinalized) and verify reconnecting STILL succeeds!
+            await SendBinaryAsync(lobbyWs, InsightFrame.BuildClientRequest(InsightMessageType.LockCoOpSessionRequest, 43, 0, w =>
+            {
+                w.Write(generatedGuid);
+            }), ct);
+            using (var r = new MirrorBinaryReader(await ReceiveBinaryAsync(lobbyWs, ct)))
+            {
+                Assert((InsightMessageType)r.ReadInt16() == InsightMessageType.LockCoOpSessionResponse && r.ReadInt32() == 43, "Lock CoOp header");
+                Assert(r.ReadBoolean(), "LockCoOpSession failed");
+            }
+
+            await SendBinaryAsync(lobbyWs, InsightFrame.BuildClientRequest(InsightMessageType.JoinCoOpSessionRequest, 44, 0, w =>
+            {
+                w.Write(expectedJoinLink);
+            }), ct);
+            using (var r = new MirrorBinaryReader(await ReceiveBinaryAsync(lobbyWs, ct)))
+            {
+                Assert((InsightMessageType)r.ReadInt16() == InsightMessageType.JoinCoOpSessionResponse && r.ReadInt32() == 44, "Locked CoOp reconnect header");
+                Assert(r.ReadBoolean(), "Reconnecting to a locked Co-Op session MUST succeed!");
+                _ = r.ReadString();
+                Assert(r.ReadString() == generatedGuid, "Reconnected sessionId mismatch");
+                int ac = r.ReadInt32();
+                Assert(ac >= 1, "Expected >=1 candidate listen address on reconnect");
+                for (int i = 0; i < ac; i++) _ = r.ReadString();
+                Assert(r.ReadInt16() == 7778, "Expected Co-Op port 7778 on reconnect");
+                Assert(r.Remaining == 0, "Locked CoOp reconnect trailing bytes");
+            }
+
+            // Verify CoOpInviteWebServer HTTP endpoints (including Copy Link remaining available when locked!)
             if (config.CoOpWebPort > 0)
             {
                 using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
                 string health = await http.GetStringAsync($"http://127.0.0.1:{config.CoOpWebPort}/health", ct);
                 Assert(health.Contains("\"ok\""), $"Unexpected /health response: {health}");
                 string joinHtml = await http.GetStringAsync($"http://127.0.0.1:{config.CoOpWebPort}/join/{generatedGuid}", ct);
-                Assert(joinHtml.Contains($"https://atlasrogues.com/join/{generatedGuid}"), "Join page missing in-game link");
+                Assert(joinHtml.Contains(expectedJoinLink), "Join page missing in-game link (even when locked for reconnect)");
                 Assert(joinHtml.Contains($"atlasrogues://game/155/region/live/{generatedGuid}"), "Join page missing protocol URI");
+                // Also verify stripped-prefix reverse-proxy route (GET /<guid>) renders the invite detail page
+                string strippedJoinHtml = await http.GetStringAsync($"http://127.0.0.1:{config.CoOpWebPort}/{generatedGuid}", ct);
+                Assert(strippedJoinHtml.Contains("Atlas Rogues Co-Op Invite") && strippedJoinHtml.Contains(expectedJoinLink), "Stripped-prefix /<guid> invite page failed");
                 string sessionsJson = await http.GetStringAsync($"http://127.0.0.1:{config.CoOpWebPort}/api/sessions", ct);
                 Assert(sessionsJson.Contains(generatedGuid), "Sessions API missing active Co-Op GUID");
+                string joinApiJson = await http.GetStringAsync($"http://127.0.0.1:{config.CoOpWebPort}/join/api.json", ct);
+                Assert(joinApiJson.Contains("\"sessions\"") && joinApiJson.Contains(generatedGuid) && joinApiJson.Contains(expectedJoinLink), "/join/api.json missing active Co-Op session");
             }
 
             await SendBinaryAsync(lobbyWs, InsightFrame.BuildClientRequest(InsightMessageType.CloseCoOpSessionNotification, 0, 0, w => w.Write(generatedGuid)), ct);
-            Console.WriteLine($"[PASS] Co-Op GUID link generation, Continue-Run re-register & HTTP Invite Server (GUID={generatedGuid})");
+            Console.WriteLine($"[PASS] Co-Op GUID link generation, Continue-Run re-register, Locked-Session Reconnect & HTTP Invite Server (GUID={generatedGuid})");
 
             // 14) Verify built-in Co-Op TCP Reverse-Tunnel Relay (zero port forwarding for Lobby + Combat)
             if (config.CoOpRelayPort > 0)

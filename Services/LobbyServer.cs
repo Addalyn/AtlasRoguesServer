@@ -115,6 +115,7 @@ public sealed class LobbyServer : IAsyncDisposable
         {
             Console.WriteLine($"[Lobby] {closed} Co-Op sessie(s) opgeschoond na verbreken van {conn.Handle}.");
         }
+        _coopSessions.RemoveActiveMemberFromAllSessions(conn.AccountId);
         return Task.CompletedTask;
     }
 
@@ -181,6 +182,10 @@ public sealed class LobbyServer : IAsyncDisposable
 
             case InsightMessageType.JoinGameRequest:
                 await HandleJoinGameRequestAsync(conn, callbackId, reader, ct).ConfigureAwait(false);
+                break;
+
+            case InsightMessageType.RejoinGameRequest:
+                await HandleRejoinGameRequestAsync(conn, callbackId, reader, ct).ConfigureAwait(false);
                 break;
 
             case InsightMessageType.GameInfoUpdateRequest:
@@ -682,8 +687,10 @@ public sealed class LobbyServer : IAsyncDisposable
         };
 
         LobbyPlayerInfoDto joinedPlayer;
+        bool alreadyLaunched;
         lock (match.SyncRoot)
         {
+            alreadyLaunched = match.GameInfo.GameStatus is GameStatus.Launched or GameStatus.Connecting or GameStatus.Loading or GameStatus.Loaded or GameStatus.Started;
             match.ParticipantConnections[conn.ConnectionId] = conn;
             match.SessionInfoByAccountId[profile.AccountId] = joinSession;
 
@@ -693,6 +700,10 @@ public sealed class LobbyServer : IAsyncDisposable
             if (existingPlayer is not null)
             {
                 joinedPlayer = existingPlayer;
+                if (alreadyLaunched)
+                {
+                    joinedPlayer.ReadyState = ReadyState.Ready;
+                }
             }
             else
             {
@@ -711,7 +722,7 @@ public sealed class LobbyServer : IAsyncDisposable
                     IsGameOwner = false,
                     Difficulty = BotDifficulty.Hard,
                     TeamId = Team.TeamA,
-                    ReadyState = ReadyState.Accepted,
+                    ReadyState = alreadyLaunched ? ReadyState.Ready : ReadyState.Accepted,
                     ControllingPlayerId = 0,
                     EffectiveClientAccessLevel = ClientAccessLevel.Admin,
                     CharacterInfo = new LobbyCharacterInfoDto
@@ -733,6 +744,8 @@ public sealed class LobbyServer : IAsyncDisposable
 
         Console.WriteLine($"[Lobby] '{profile.Handle}' (PlayerId={joinedPlayer.PlayerId}) joint Co-Op match op GameServer '{match.GameServerProcessCode}' (totaal {match.ParticipantConnections.Count} spelers).");
 
+        LobbyGameInfoDto gameInfoForGuest = ResolveMatchGameInfoForParticipant(match, conn);
+
         // 1) JoinGameResponse
         await conn.SendMessageAsync(
             InsightMessageType.JoinGameResponse,
@@ -744,24 +757,28 @@ public sealed class LobbyServer : IAsyncDisposable
             },
             ct).ConfigureAwait(false);
 
-        // 2) GameAssignmentNotification
+        // 2) GameAssignmentNotification (always tailored with Relay/WAN combat address for guests!)
         await conn.SendMessageAsync(
             InsightMessageType.GameAssignmentNotification,
             callbackId: 0,
-            w => ProtocolWriters.WriteGameAssignmentNotification(w, match.GameInfo, joinedPlayer),
+            w => ProtocolWriters.WriteGameAssignmentNotification(w, gameInfoForGuest, joinedPlayer),
             ct).ConfigureAwait(false);
 
         // 3) Broadcast updated GameInfoNotification to all participants
         await BroadcastGameInfoAsync(match, ct).ConfigureAwait(false);
 
         // If the match already launched, also push GameStatusNotification(Launched) so the late-joining client connects immediately!
-        if (match.GameInfo.GameStatus is GameStatus.Launched or GameStatus.Connecting or GameStatus.Loading or GameStatus.Loaded or GameStatus.Started)
+        if (alreadyLaunched)
         {
             await conn.SendMessageAsync(
                 InsightMessageType.GameStatusNotification,
                 callbackId: 0,
                 w => ProtocolWriters.WriteGameStatusNotification(w, match.GameServerProcessCode, GameStatus.Launched),
                 ct).ConfigureAwait(false);
+        }
+        else
+        {
+            await TryLaunchIfReadyAsync(match, ct).ConfigureAwait(false);
         }
     }
 
@@ -786,10 +803,11 @@ public sealed class LobbyServer : IAsyncDisposable
 
         foreach (var (participant, player) in targets)
         {
+            LobbyGameInfoDto gameInfoToSend = ResolveMatchGameInfoForParticipant(match, participant);
             await participant.SendMessageAsync(
                 InsightMessageType.GameInfoNotification,
                 callbackId: 0,
-                w => ProtocolWriters.WriteGameInfoNotification(w, match.GameInfo, match.TeamInfo, player),
+                w => ProtocolWriters.WriteGameInfoNotification(w, gameInfoToSend, match.TeamInfo, player),
                 ct).ConfigureAwait(false);
         }
     }
@@ -824,12 +842,63 @@ public sealed class LobbyServer : IAsyncDisposable
 
             if (!match.LaunchRequested && incomingTeamInfo is not null && incomingTeamInfo.TeamPlayerInfo.Count > 0)
             {
-                // Assign unique PlayerIds to any newly added proxy roster slots (client sends PlayerId = 0 for clones).
+                // Build lookup of existing primary human slots so a stale GameInfoUpdate from Host
+                // NEVER downgrades a Guest's ReadyState (Ready -> Accepted) or clobbers their self-updated CharacterInfo!
+                Dictionary<long, LobbyPlayerInfoDto> existingPrimaryByAccount = new();
+                foreach (LobbyPlayerInfoDto prev in match.TeamInfo.TeamPlayerInfo)
+                {
+                    if (!prev.IsNpcBot && prev.ControllingPlayerId == 0 && prev.AccountId != 0)
+                    {
+                        existingPrimaryByAccount[prev.AccountId] = prev;
+                    }
+                }
+
+                // Pass 1: preserve primary PlayerIds, ReadyState (never downgrade Ready -> Accepted), and Guest CharacterInfo.
+                Dictionary<long, int> primaryPlayerIdByAccount = new();
+                foreach (LobbyPlayerInfoDto p in incomingTeamInfo.TeamPlayerInfo)
+                {
+                    if (!p.IsNpcBot && p.ControllingPlayerId == 0 && p.AccountId != 0
+                        && existingPrimaryByAccount.TryGetValue(p.AccountId, out LobbyPlayerInfoDto? prev))
+                    {
+                        p.PlayerId = prev.PlayerId;
+                        if (prev.ReadyState == ReadyState.Ready)
+                        {
+                            p.ReadyState = ReadyState.Ready;
+                        }
+                        if (p.AccountId != conn.AccountId && match.SelfUpdatedAccountIds.Contains(p.AccountId))
+                        {
+                            p.CharacterInfo = prev.CharacterInfo;
+                        }
+                        primaryPlayerIdByAccount[p.AccountId] = p.PlayerId;
+                    }
+                    else if (!p.IsNpcBot && p.ControllingPlayerId == 0 && p.AccountId != 0)
+                    {
+                        if (p.PlayerId <= 0) p.PlayerId = match.NextPlayerId++;
+                        primaryPlayerIdByAccount[p.AccountId] = p.PlayerId;
+                    }
+                }
+
+                // Preserve any already-joined primary human player missing from a stale incoming snapshot.
+                foreach (var (accId, prev) in existingPrimaryByAccount)
+                {
+                    if (!primaryPlayerIdByAccount.ContainsKey(accId))
+                    {
+                        incomingTeamInfo.TeamPlayerInfo.Add(prev);
+                        primaryPlayerIdByAccount[accId] = prev.PlayerId;
+                    }
+                }
+
+                // Pass 2: assign unique PlayerIds to cloned proxy slots and align ControllingPlayerId with primary PlayerId.
                 foreach (LobbyPlayerInfoDto p in incomingTeamInfo.TeamPlayerInfo)
                 {
                     if (p.PlayerId <= 0)
                     {
                         p.PlayerId = match.NextPlayerId++;
+                    }
+                    if (p.ControllingPlayerId != 0 && p.AccountId != 0
+                        && primaryPlayerIdByAccount.TryGetValue(p.AccountId, out int primaryId))
+                    {
+                        p.ControllingPlayerId = primaryId;
                     }
                 }
 
@@ -841,15 +910,16 @@ public sealed class LobbyServer : IAsyncDisposable
             match.GameInfo.UpdateTimestamp = DateTime.UtcNow.Ticks;
         }
 
-        Console.WriteLine($"[Lobby] GameInfoUpdate: {match.TeamInfo.TeamPlayerInfo.Count} slots ({string.Join(", ", match.TeamInfo.TeamPlayerInfo.Select(p => $"{p.CharacterInfo.CharacterType}[id={p.PlayerId},ctrl={p.ControllingPlayerId}]"))})");
+        Console.WriteLine($"[Lobby] GameInfoUpdate: {match.TeamInfo.TeamPlayerInfo.Count} slots ({string.Join(", ", match.TeamInfo.TeamPlayerInfo.Select(p => $"{p.CharacterInfo.CharacterType}[id={p.PlayerId},ctrl={p.ControllingPlayerId},ready={p.ReadyState}]"))})");
 
+        LobbyGameInfoDto gameInfoForCaller = ResolveMatchGameInfoForParticipant(match, conn);
         await conn.SendMessageAsync(
             InsightMessageType.GameInfoUpdateResponse,
             callbackId,
             w =>
             {
                 ProtocolWriters.WriteAllianceResponseHeader(w, success: true);
-                w.WriteNullable(match.GameInfo, static (wr, g) => g.Write(wr));
+                w.WriteNullable(gameInfoForCaller, static (wr, g) => g.Write(wr));
                 w.WriteNullable(match.TeamInfo, static (wr, t) => t.Write(wr));
                 w.Write(false); // LocalizedFailure
             },
@@ -891,50 +961,63 @@ public sealed class LobbyServer : IAsyncDisposable
             return;
         }
 
-        LobbyPlayerInfoDto? target = match.TeamInfo.TeamPlayerInfo.FirstOrDefault(p => p.PlayerId == update.PlayerId)
-            ?? match.TeamInfo.TeamPlayerInfo.FirstOrDefault(p => p.AccountId == conn.AccountId && p.ControllingPlayerId == 0)
-            ?? match.TeamInfo.TeamPlayerInfo.First();
-
-        if (update.CharacterType.HasValue)
+        LobbyPlayerInfoDto target;
+        lock (match.SyncRoot)
         {
-            target.CharacterInfo.CharacterType = update.CharacterType.Value;
-            if (target.ControllingPlayerId == 0)
+            target = match.TeamInfo.TeamPlayerInfo.FirstOrDefault(p => p.PlayerId == update.PlayerId)
+                ?? match.TeamInfo.TeamPlayerInfo.FirstOrDefault(p => p.AccountId == conn.AccountId && p.ControllingPlayerId == 0)
+                ?? match.TeamInfo.TeamPlayerInfo.First();
+
+            if (update.CharacterType.HasValue)
             {
-                profile.LastCharacter = update.CharacterType.Value;
-                _profiles.Save(profile);
+                target.CharacterInfo.CharacterType = update.CharacterType.Value;
+                if (target.ControllingPlayerId == 0)
+                {
+                    profile.LastCharacter = update.CharacterType.Value;
+                    _profiles.Save(profile);
+                }
             }
-        }
 
-        if (update.Skin is not null)
-        {
-            target.CharacterInfo.SkinIndex = update.Skin[0];
-            target.CharacterInfo.PatternIndex = update.Skin[1];
-            target.CharacterInfo.ColorIndex = update.Skin[2];
-        }
+            if (update.Skin is not null)
+            {
+                target.CharacterInfo.SkinIndex = update.Skin[0];
+                target.CharacterInfo.PatternIndex = update.Skin[1];
+                target.CharacterInfo.ColorIndex = update.Skin[2];
+            }
 
-        if (update.Cards is not null)
-        {
-            target.CharacterInfo.PrepCard = (CardType)update.Cards[0];
-            target.CharacterInfo.CombatCard = (CardType)update.Cards[1];
-            target.CharacterInfo.DashCard = (CardType)update.Cards[2];
-        }
+            if (update.Cards is not null)
+            {
+                target.CharacterInfo.PrepCard = (CardType)update.Cards[0];
+                target.CharacterInfo.CombatCard = (CardType)update.Cards[1];
+                target.CharacterInfo.DashCard = (CardType)update.Cards[2];
+            }
 
-        if (update.Gears is not null)
-        {
-            target.CharacterInfo.Gears = update.Gears.ToArray();
-        }
+            if (update.Gears is not null)
+            {
+                target.CharacterInfo.Gears = update.Gears.ToArray();
+            }
 
-        if (update.VfxSwaps is not null)
-        {
-            target.CharacterInfo.VfxSwaps = update.VfxSwaps.ToArray();
-        }
+            if (update.VfxSwaps is not null)
+            {
+                target.CharacterInfo.VfxSwaps = update.VfxSwaps.ToArray();
+            }
 
-        if (update.ReadyState.HasValue)
-        {
-            target.ReadyState = update.ReadyState.Value;
-        }
+            if (update.ReadyState.HasValue)
+            {
+                // Never downgrade Ready -> Accepted once launch is already requested.
+                if (!match.LaunchRequested || update.ReadyState.Value == ReadyState.Ready)
+                {
+                    target.ReadyState = update.ReadyState.Value;
+                }
+            }
 
-        match.GameInfo.UpdateTimestamp = DateTime.UtcNow.Ticks;
+            if (target.ControllingPlayerId == 0 && target.AccountId == conn.AccountId)
+            {
+                match.SelfUpdatedAccountIds.Add(conn.AccountId);
+            }
+
+            match.GameInfo.UpdateTimestamp = DateTime.UtcNow.Ticks;
+        }
 
         await conn.SendMessageAsync(
             InsightMessageType.PlayerInfoUpdateResponse,
@@ -966,11 +1049,13 @@ public sealed class LobbyServer : IAsyncDisposable
 
             int requiredPlayers = Math.Max(1, match.GameInfo.GameMission.PlayerCount);
             bool rosterComplete = match.TeamInfo.TeamPlayerInfo.Count >= requiredPlayers;
-            bool allHumansReady = match.TeamInfo.TeamPlayerInfo
+            List<LobbyPlayerInfoDto> primaryHumans = match.TeamInfo.TeamPlayerInfo
                 .Where(p => !p.IsNpcBot && p.ControllingPlayerId == 0)
-                .All(p => p.ReadyState == ReadyState.Ready);
+                .ToList();
+            bool allHumansReady = primaryHumans.Count > 0 && primaryHumans.All(p => p.ReadyState == ReadyState.Ready);
+            bool allHumansHaveSession = primaryHumans.All(p => match.SessionInfoByAccountId.ContainsKey(p.AccountId));
 
-            shouldLaunch = rosterComplete && allHumansReady;
+            shouldLaunch = rosterComplete && allHumansReady && allHumansHaveSession;
             if (shouldLaunch)
             {
                 match.LaunchRequested = true;
@@ -1013,14 +1098,29 @@ public sealed class LobbyServer : IAsyncDisposable
         await _monitorServer.SendLaunchGameAsync(gsConn, match.GameInfo, match.TeamInfo, sessionMap, ct).ConfigureAwait(false);
     }
 
+    private ActiveMatchSession? FindMatchByProcessOrAccount(string processCode, long accountId)
+    {
+        if (!string.IsNullOrWhiteSpace(processCode) && _matchesByProcessCode.TryGetValue(processCode, out ActiveMatchSession? byCode))
+        {
+            return byCode;
+        }
+        if (accountId != 0)
+        {
+            return _matchesByProcessCode.Values.FirstOrDefault(m => m.OwnerConnection.AccountId == accountId);
+        }
+        return null;
+    }
+
     private async Task HandleMonitorLaunchGameResponseAsync(
         string processCode,
+        long accountId,
         bool success,
         string errorMessage,
         LobbyGameInfoDto? updatedGameInfo,
         string serverAddress)
     {
-        if (!_matchesByProcessCode.TryGetValue(processCode, out ActiveMatchSession? match))
+        ActiveMatchSession? match = FindMatchByProcessOrAccount(processCode, accountId);
+        if (match is null)
         {
             return;
         }
@@ -1050,21 +1150,23 @@ public sealed class LobbyServer : IAsyncDisposable
         List<ClientConnection> participants;
         lock (match.SyncRoot)
         {
+            // Ensure every human participant's ReadyState is Ready so AppState_AllstarsMap.Update()
+            // ("IsReady() && gameStatus >= GameStatus.Launched") transitions EVERY client into AppState_GameLoading!
+            foreach (LobbyPlayerInfoDto p in match.TeamInfo.TeamPlayerInfo)
+            {
+                if (!p.IsNpcBot && p.ControllingPlayerId == 0)
+                {
+                    p.ReadyState = ReadyState.Ready;
+                }
+            }
             participants = match.ParticipantConnections.Values.Where(c => c.IsOpen).ToList();
         }
 
         Console.WriteLine($"[Lobby] -> Match LAUNCHED op {match.GameInfo.GameServerAddress}! Stuur GameInfo + GameStatus(Launched) naar {participants.Count} speler(s): {string.Join(", ", participants.Select(p => $"'{p.Handle}'"))}");
 
-        // Send tailored GameInfoNotification per participant:
-        // 1) If Host has an active CoOpRelayServer tunnel, route all Guests through server's public combat relay port
-        //    (zero port forwarding required on Host!).
-        // 2) Otherwise, if Host reported a private LAN IP (e.g. 192.168.0.153:7777 because UPnP was off),
-        //    remote WAN Co-Op guests receive Host's public IP + same port so they can reach Host's forwarded port!
-        string hostPublicIp = ExtractIp(match.OwnerConnection.ForwardedForAddress ?? match.OwnerConnection.RemoteAddress);
-        SplitHostPort(match.GameInfo.GameServerAddress, out string reportedHostIp, out string reportedPort);
-
-        RelayHostTunnel? relayTunnel = null;
-        if (_relayServer is not null && _relayServer.TryGetHostTunnel(match.OwnerConnection.AccountId, out relayTunnel) && relayTunnel is not null)
+        // Update Host's CoOpRelayServer combat target port if Host has an active relay tunnel.
+        SplitHostPort(match.GameInfo.GameServerAddress, out _, out string reportedPort);
+        if (_relayServer is not null && _relayServer.TryGetHostTunnel(match.OwnerConnection.AccountId, out RelayHostTunnel? relayTunnel) && relayTunnel is not null)
         {
             if (int.TryParse(reportedPort, out int parsedCombatPort) && parsedCombatPort > 0)
             {
@@ -1083,37 +1185,11 @@ public sealed class LobbyServer : IAsyncDisposable
             }
             if (player is null) continue;
 
-            LobbyGameInfoDto gameInfoToSend = match.GameInfo;
+            LobbyGameInfoDto gameInfoToSend = ResolveMatchGameInfoForParticipant(match, participant);
             bool isGuest = participant.ConnectionId != match.OwnerConnection.ConnectionId;
-
-            if (isGuest && relayTunnel is not null)
+            if (isGuest && !string.Equals(gameInfoToSend.GameServerAddress, match.GameInfo.GameServerAddress, StringComparison.Ordinal))
             {
-                string relayHost = ResolveRelayHostForClient(participant);
-                gameInfoToSend = CloneGameInfoWithAddress(match.GameInfo, $"{relayHost}:{relayTunnel.PublicCombatPort}");
-                Console.WriteLine($"[Lobby] -> Co-Op RELAY combat adres voor gast '{participant.Handle}': {gameInfoToSend.GameServerAddress} (-> host 127.0.0.1:{relayTunnel.TargetCombatPort})");
-            }
-            else
-            {
-                string participantIp = ExtractIp(participant.ForwardedForAddress ?? participant.RemoteAddress);
-                bool isRemoteGuest = isGuest
-                    && !string.Equals(participantIp, hostPublicIp, StringComparison.OrdinalIgnoreCase)
-                    && !CoOpSessionInfo.IsLoopback(participantIp)
-                    && !CoOpSessionInfo.IsPrivateIpv4(participantIp);
-
-                if (isRemoteGuest
-                    && !string.IsNullOrEmpty(reportedPort)
-                    && (CoOpSessionInfo.IsPrivateIpv4(reportedHostIp) || CoOpSessionInfo.IsLoopback(reportedHostIp)))
-                {
-                    string? wanTarget = !string.IsNullOrEmpty(hostPublicIp) && !CoOpSessionInfo.IsPrivateIpv4(hostPublicIp) && !CoOpSessionInfo.IsLoopback(hostPublicIp)
-                        ? hostPublicIp
-                        : (!string.IsNullOrWhiteSpace(_config.PublicHostname) ? _config.PublicHostname.Trim() : null);
-
-                    if (!string.IsNullOrEmpty(wanTarget))
-                    {
-                        gameInfoToSend = CloneGameInfoWithAddress(match.GameInfo, $"{wanTarget}:{reportedPort}");
-                        Console.WriteLine($"[Lobby] -> Co-Op WAN adres voor gast '{participant.Handle}': {gameInfoToSend.GameServerAddress}");
-                    }
-                }
+                Console.WriteLine($"[Lobby] -> Co-Op combat adres voor gast '{participant.Handle}': {gameInfoToSend.GameServerAddress}");
             }
 
             await participant.SendMessageAsync(
@@ -1128,10 +1204,12 @@ public sealed class LobbyServer : IAsyncDisposable
         }
     }
 
-    private async Task HandleMonitorGameSummaryReceivedAsync(string processCode, GameResult result)
+    private async Task HandleMonitorGameSummaryReceivedAsync(string processCode, long accountId, GameResult result)
     {
-        if (!_matchesByProcessCode.TryGetValue(processCode, out ActiveMatchSession? match))
+        ActiveMatchSession? match = FindMatchByProcessOrAccount(processCode, accountId);
+        if (match is null)
         {
+            Console.WriteLine($"[Lobby] Waarschuwing: ServerGameSummaryNotification ontvangen voor onbekende match '{processCode}' (AccountId={accountId}, result={result}).");
             return;
         }
 
@@ -1172,18 +1250,30 @@ public sealed class LobbyServer : IAsyncDisposable
 
             if (participant.IsOpen)
             {
-                // Push MatchResultsNotification so UIGameOverScreen completes the Victory/Defeat screen and exits cleanly back to the map!
-                await participant.SendMessageAsync(
-                    InsightMessageType.MatchResultsNotification,
-                    callbackId: 0,
-                    w => ProtocolWriters.WriteMatchResultsNotification(w, profile, missionId, result)).ConfigureAwait(false);
+                try
+                {
+                    // Push MatchResultsNotification so UIGameOverScreen completes the Victory/Defeat screen and exits cleanly back to the map!
+                    await participant.SendMessageAsync(
+                        InsightMessageType.MatchResultsNotification,
+                        callbackId: 0,
+                        w => ProtocolWriters.WriteMatchResultsNotification(w, profile, missionId, result)).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[Lobby] Kon MatchResultsNotification niet sturen naar '{profile.Handle}': {ex.Message}");
+                }
+            }
+            else
+            {
+                Console.WriteLine($"[Lobby] Waarschuwing: Lobby-verbinding voor '{profile.Handle}' was al gesloten bij MatchResultsNotification.");
             }
         }
     }
 
-    private async Task HandleMonitorGameStatusChangedAsync(string processCode, GameStatus status)
+    private async Task HandleMonitorGameStatusChangedAsync(string processCode, long accountId, GameStatus status)
     {
-        if (!_matchesByProcessCode.TryGetValue(processCode, out ActiveMatchSession? match))
+        ActiveMatchSession? match = FindMatchByProcessOrAccount(processCode, accountId);
+        if (match is null)
         {
             return;
         }
@@ -1199,10 +1289,17 @@ public sealed class LobbyServer : IAsyncDisposable
 
         foreach (ClientConnection participant in participants)
         {
-            await participant.SendMessageAsync(
-                InsightMessageType.GameStatusNotification,
-                callbackId: 0,
-                w => ProtocolWriters.WriteGameStatusNotification(w, match.GameServerProcessCode, status)).ConfigureAwait(false);
+            try
+            {
+                await participant.SendMessageAsync(
+                    InsightMessageType.GameStatusNotification,
+                    callbackId: 0,
+                    w => ProtocolWriters.WriteGameStatusNotification(w, match.GameServerProcessCode, status)).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[Lobby] Kon GameStatusNotification({status}) niet sturen naar '{participant.Handle}': {ex.Message}");
+            }
         }
 
         if (status == GameStatus.Stopped)
@@ -1243,6 +1340,16 @@ public sealed class LobbyServer : IAsyncDisposable
                 InsightMessageType.GameAssignmentNotification,
                 callbackId: 0,
                 w => ProtocolWriters.WriteGameAssignmentNotification(w, null, null, finalResult),
+                ct).ConfigureAwait(false);
+        }
+        else if (isPermanent)
+        {
+            // Fallback: even if the match entry was already cleared (e.g. Monitor status race), still unassign the client
+            // with its reported GameResult so UIGameOverScreen never gets stuck after settlement.
+            await conn.SendMessageAsync(
+                InsightMessageType.GameAssignmentNotification,
+                callbackId: 0,
+                w => ProtocolWriters.WriteGameAssignmentNotification(w, null, null, clientResult),
                 ct).ConfigureAwait(false);
         }
 
@@ -1576,15 +1683,153 @@ public sealed class LobbyServer : IAsyncDisposable
 
     private async Task HandlePreviousGameInfoRequestAsync(ClientConnection conn, int callbackId, CancellationToken ct)
     {
+        ActiveMatchSession? activeMatch = FindActiveMatchForAccount(conn.AccountId);
+        LobbyGameInfoDto? prevInfo = activeMatch is not null
+            ? ResolveMatchGameInfoForParticipant(activeMatch, conn)
+            : null;
+
+        if (prevInfo is not null)
+        {
+            Console.WriteLine($"[Lobby] PreviousGameInfo gevonden voor '{conn.Handle}': match '{prevInfo.GameServerProcessCode}' ({prevInfo.GameStatus}) op {prevInfo.GameServerAddress}.");
+        }
+
         await conn.SendMessageAsync(
             InsightMessageType.PreviousGameInfoResponse,
             callbackId,
             w =>
             {
                 ProtocolWriters.WriteAllianceResponseHeader(w, success: true);
-                w.Write(false); // PreviousGameInfo == null
+                w.WriteNullable(prevInfo, static (wr, g) => g.Write(wr));
             },
             ct).ConfigureAwait(false);
+    }
+
+    private async Task HandleRejoinGameRequestAsync(ClientConnection conn, int callbackId, MirrorBinaryReader reader, CancellationToken ct)
+    {
+        LobbyGameInfoDto? requestedGameInfo = reader.ReadNullable(LobbyGameInfoDto.Read);
+        bool accept = reader.Remaining >= 1 && reader.ReadBoolean();
+
+        ActiveMatchSession? match = null;
+        if (!string.IsNullOrWhiteSpace(requestedGameInfo?.GameServerProcessCode))
+        {
+            _matchesByProcessCode.TryGetValue(requestedGameInfo.GameServerProcessCode, out match);
+        }
+        match ??= FindActiveMatchForAccount(conn.AccountId);
+
+        if (!accept || match is null)
+        {
+            await conn.SendMessageAsync(
+                InsightMessageType.RejoinGameResponse,
+                callbackId,
+                w => ProtocolWriters.WriteAllianceResponseHeader(w, success: true),
+                ct).ConfigureAwait(false);
+            return;
+        }
+
+        LobbyPlayerInfoDto? player;
+        lock (match.SyncRoot)
+        {
+            match.ParticipantConnections[conn.ConnectionId] = conn;
+            if (_sessionsByConnId.TryGetValue(conn.ConnectionId, out LobbySessionInfoDto? sess))
+            {
+                match.SessionInfoByAccountId[conn.AccountId] = sess;
+            }
+            player = match.TeamInfo.TeamPlayerInfo
+                .FirstOrDefault(p => p.AccountId == conn.AccountId && p.ControllingPlayerId == 0)
+                ?? match.TeamInfo.TeamPlayerInfo.FirstOrDefault();
+        }
+        _matchesByConnId[conn.ConnectionId] = match;
+
+        await _monitorServer.SendReconnectPlayerAsync(match.GameServerProcessCode, conn.AccountId, conn.SessionToken, ct).ConfigureAwait(false);
+
+        LobbyGameInfoDto gameInfoToSend = ResolveMatchGameInfoForParticipant(match, conn);
+        Console.WriteLine($"[Lobby] '{conn.Handle}' herverbindt met lopende match '{match.GameServerProcessCode}' op {gameInfoToSend.GameServerAddress}.");
+
+        await conn.SendMessageAsync(
+            InsightMessageType.RejoinGameResponse,
+            callbackId,
+            w => ProtocolWriters.WriteAllianceResponseHeader(w, success: true),
+            ct).ConfigureAwait(false);
+
+        await conn.SendMessageAsync(
+            InsightMessageType.GameAssignmentNotification,
+            callbackId: 0,
+            w => ProtocolWriters.WriteGameAssignmentNotification(w, gameInfoToSend, player, GameResult.NoResult, reconnection: true),
+            ct).ConfigureAwait(false);
+
+        if (player is not null)
+        {
+            await conn.SendMessageAsync(
+                InsightMessageType.GameInfoNotification,
+                callbackId: 0,
+                w => ProtocolWriters.WriteGameInfoNotification(w, gameInfoToSend, match.TeamInfo, player),
+                ct).ConfigureAwait(false);
+        }
+
+        await conn.SendMessageAsync(
+            InsightMessageType.GameStatusNotification,
+            callbackId: 0,
+            w => ProtocolWriters.WriteGameStatusNotification(w, match.GameServerProcessCode, GameStatus.Launched),
+            ct).ConfigureAwait(false);
+    }
+
+    private ActiveMatchSession? FindActiveMatchForAccount(long accountId)
+    {
+        if (accountId == 0) return null;
+        foreach (ActiveMatchSession m in _matchesByProcessCode.Values)
+        {
+            if (m.GameInfo.GameStatus is not (GameStatus.Launched or GameStatus.Connecting or GameStatus.Loading or GameStatus.Loaded or GameStatus.Started))
+            {
+                continue;
+            }
+
+            lock (m.SyncRoot)
+            {
+                if (m.TeamInfo.TeamPlayerInfo.Any(p => p.AccountId == accountId && p.ControllingPlayerId == 0))
+                {
+                    return m;
+                }
+            }
+        }
+        return null;
+    }
+
+    private LobbyGameInfoDto ResolveMatchGameInfoForParticipant(ActiveMatchSession match, ClientConnection participant)
+    {
+        bool isGuest = participant.ConnectionId != match.OwnerConnection.ConnectionId;
+        if (!isGuest || string.IsNullOrWhiteSpace(match.GameInfo.GameServerAddress))
+        {
+            return match.GameInfo;
+        }
+
+        if (_relayServer is not null && _relayServer.TryGetHostTunnel(match.OwnerConnection.AccountId, out RelayHostTunnel? relayTunnel) && relayTunnel is not null)
+        {
+            string relayHost = ResolveRelayHostForClient(participant);
+            return CloneGameInfoWithAddress(match.GameInfo, $"{relayHost}:{relayTunnel.PublicCombatPort}");
+        }
+
+        string hostPublicIp = ExtractIp(match.OwnerConnection.ForwardedForAddress ?? match.OwnerConnection.RemoteAddress);
+        SplitHostPort(match.GameInfo.GameServerAddress, out string reportedHostIp, out string reportedPort);
+        string participantIp = ExtractIp(participant.ForwardedForAddress ?? participant.RemoteAddress);
+        bool isRemoteGuest = !string.Equals(participantIp, hostPublicIp, StringComparison.OrdinalIgnoreCase)
+            && !CoOpSessionInfo.IsLoopback(participantIp)
+            && !CoOpSessionInfo.IsPrivateIpv4(participantIp);
+
+        if (isRemoteGuest
+            && !string.IsNullOrEmpty(reportedPort)
+            && (CoOpSessionInfo.IsPrivateIpv4(reportedHostIp) || CoOpSessionInfo.IsLoopback(reportedHostIp)))
+        {
+            string? wanTarget = !string.IsNullOrEmpty(hostPublicIp) && !CoOpSessionInfo.IsPrivateIpv4(hostPublicIp) && !CoOpSessionInfo.IsLoopback(hostPublicIp)
+                ? hostPublicIp
+                : (!string.IsNullOrWhiteSpace(_config.PublicHostname) ? _config.PublicHostname.Trim() : null);
+
+            if (!string.IsNullOrEmpty(wanTarget))
+            {
+                return CloneGameInfoWithAddress(match.GameInfo, $"{wanTarget}:{reportedPort}");
+            }
+        }
+
+        return match.GameInfo;
     }
 
     private async Task HandleUpdateUiStateAsync(ClientConnection conn, int callbackId, MirrorBinaryReader reader, CancellationToken ct)
@@ -1713,9 +1958,11 @@ public sealed class LobbyServer : IAsyncDisposable
             ListenAddress = effectiveListenAddress,
             InternalListenAddress = effectiveInternalAddress,
             HostPublicIp = hostPublicIp,
-            ListenPort = listenPort
+            ListenPort = listenPort,
+            JoinBaseUrl = _config.CoOpJoinBaseUrl
         };
         session.MemberAccountIds.Add(conn.AccountId);
+        session.KnownMemberAccountIds.Add(conn.AccountId);
 
         bool created = _coopSessions.TryRegister(session);
         Console.WriteLine($"[CoOp] Sessie '{sessionId}' registratie={(created ? "OK" : "BESTAAT_AL")} host='{conn.Handle}' ({effectiveListenAddress} / lan={effectiveInternalAddress} / wan={hostPublicIp} : {listenPort})");
@@ -1753,13 +2000,17 @@ public sealed class LobbyServer : IAsyncDisposable
     {
         string rawSessionId = reader.ReadString() ?? string.Empty;
         string sessionId = CoOpSessionRegistry.NormalizeSessionId(rawSessionId);
-        bool found = _coopSessions.TryGet(sessionId, out CoOpSessionInfo? session) && session is not null && !session.IsLocked;
+        bool hasSession = _coopSessions.TryGet(sessionId, out CoOpSessionInfo? session) && session is not null;
+        bool allowed = hasSession && session!.CanJoinOrReconnect(conn.AccountId, _config.AllowRejoinLockedCoOpSessions);
 
-        if (found && session is not null)
+        if (allowed && session is not null)
         {
+            bool isReconnect;
             lock (session.MemberAccountIds)
             {
+                isReconnect = session.IsLocked || session.KnownMemberAccountIds.Contains(conn.AccountId);
                 session.MemberAccountIds.Add(conn.AccountId);
+                session.KnownMemberAccountIds.Add(conn.AccountId);
             }
 
             string clientIp = ExtractIp(conn.ForwardedForAddress ?? conn.RemoteAddress);
@@ -1772,7 +2023,7 @@ public sealed class LobbyServer : IAsyncDisposable
                 string relayHost = ResolveRelayHostForClient(conn);
                 addresses = new[] { relayHost };
                 effectivePort = (short)relayTunnel.PublicLobbyPort;
-                Console.WriteLine($"[CoOp] '{conn.Handle}' (IP={clientIp}) joint sessie '{session.SessionId}' via RELAY -> [{relayHost}]:{effectivePort} (-> host 127.0.0.1:{relayTunnel.TargetLobbyPort})");
+                Console.WriteLine($"[CoOp] '{conn.Handle}' (IP={clientIp}) {(isReconnect ? "herverbindt met" : "joint")} sessie '{session.SessionId}' via RELAY -> [{relayHost}]:{effectivePort} (-> host 127.0.0.1:{relayTunnel.TargetLobbyPort})");
             }
             else
             {

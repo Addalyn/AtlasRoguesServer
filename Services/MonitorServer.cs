@@ -19,9 +19,9 @@ public sealed class MonitorServer : IAsyncDisposable
     private readonly ConcurrentDictionary<string, ClientConnection> _serversByProcessCode = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<long, ClientConnection> _serversByAccountId = new();
 
-    public event Func<string, bool, string, LobbyGameInfoDto?, string, Task>? OnLaunchGameResponse;
-    public event Func<string, GameStatus, Task>? OnGameServerStatusChanged;
-    public event Func<string, GameResult, Task>? OnGameSummaryReceived;
+    public event Func<string, long, bool, string, LobbyGameInfoDto?, string, Task>? OnLaunchGameResponse;
+    public event Func<string, long, GameStatus, Task>? OnGameServerStatusChanged;
+    public event Func<string, long, GameResult, Task>? OnGameSummaryReceived;
 
     public int ActiveServerCount => _serversByProcessCode.Values.Count(c => c.IsOpen);
     public IEnumerable<ClientConnection> ActiveGameServers => _serversByProcessCode.Values.Where(c => c.IsOpen);
@@ -82,6 +82,26 @@ public sealed class MonitorServer : IAsyncDisposable
         {
             await conn.SendMonitorMessageAsync(MonitorMessageType.ShutdownGameRequest, callbackId: 0, _ => { }, ct).ConfigureAwait(false);
         }
+    }
+
+    public async Task<bool> SendReconnectPlayerAsync(string processCode, long accountId, long newSessionToken, CancellationToken ct = default)
+    {
+        if (!_serversByProcessCode.TryGetValue(processCode, out ClientConnection? conn) || !conn.IsOpen)
+        {
+            return false;
+        }
+
+        Console.WriteLine($"[Monitor] -> ReconnectPlayerRequest naar GameServer '{processCode}' (AccountId={accountId}, NewSessionToken=0x{newSessionToken:x})");
+        await conn.SendMonitorMessageAsync(
+            MonitorMessageType.ReconnectPlayerRequest,
+            callbackId: 0,
+            w =>
+            {
+                w.Write(accountId);
+                w.Write(newSessionToken);
+            },
+            ct).ConfigureAwait(false);
+        return true;
     }
 
     private Task HandleDisconnectAsync(ClientConnection conn)
@@ -157,7 +177,7 @@ public sealed class MonitorServer : IAsyncDisposable
 
                 if (OnLaunchGameResponse is not null)
                 {
-                    await OnLaunchGameResponse(conn.ProcessCode, success, errorMessage, gameInfo, serverAddress).ConfigureAwait(false);
+                    await OnLaunchGameResponse(conn.ProcessCode, conn.AccountId, success, errorMessage, gameInfo, serverAddress).ConfigureAwait(false);
                 }
                 break;
             }
@@ -168,7 +188,7 @@ public sealed class MonitorServer : IAsyncDisposable
                 Console.WriteLine($"[Monitor] GameServer '{conn.ProcessCode}' status -> {status}");
                 if (OnGameServerStatusChanged is not null)
                 {
-                    await OnGameServerStatusChanged(conn.ProcessCode, status).ConfigureAwait(false);
+                    await OnGameServerStatusChanged(conn.ProcessCode, conn.AccountId, status).ConfigureAwait(false);
                 }
                 break;
             }
@@ -194,13 +214,14 @@ public sealed class MonitorServer : IAsyncDisposable
                 Console.WriteLine($"[Monitor] ServerGameSummaryNotification van '{conn.ProcessCode}': result={result}");
                 if (OnGameSummaryReceived is not null)
                 {
-                    await OnGameSummaryReceived(conn.ProcessCode, result).ConfigureAwait(false);
+                    await OnGameSummaryReceived(conn.ProcessCode, conn.AccountId, result).ConfigureAwait(false);
                 }
                 break;
             }
 
             case MonitorMessageType.ServerGameMetricsNotification:
             case MonitorMessageType.PlayerDisconnectedNotification:
+            case MonitorMessageType.ReconnectPlayerResponse:
                 // Logged via verbose logging; no response expected.
                 break;
 

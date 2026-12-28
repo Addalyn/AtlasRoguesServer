@@ -73,7 +73,7 @@ public sealed class WebSocketServerHost : IAsyncDisposable
             try
             {
                 TcpClient tcpClient = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
-                tcpClient.NoDelay = true;
+                ConfigureTcpKeepAlive(tcpClient);
                 _ = Task.Run(() => HandleTcpClientAsync(tcpClient, ct), ct);
             }
             catch (OperationCanceledException)
@@ -249,6 +249,8 @@ public sealed class WebSocketServerHost : IAsyncDisposable
                 continue;
             }
 
+            connection.TouchActivity();
+
             using var reader = new MirrorBinaryReader(frameBytes);
             InsightMessageType msgType = (InsightMessageType)reader.ReadInt16();
             int callbackId = reader.ReadInt32();
@@ -351,6 +353,26 @@ public sealed class WebSocketServerHost : IAsyncDisposable
         }
 
         return hasUpgrade && !string.IsNullOrEmpty(wsKey);
+    }
+
+    private static void ConfigureTcpKeepAlive(TcpClient tcpClient)
+    {
+        tcpClient.NoDelay = true;
+        Socket socket = tcpClient.Client;
+        try
+        {
+            // OS-level Layer-4 TCP Keep-Alive keeps NAT/CGNAT/firewall mappings alive during long boss fights
+            // (client only heartbeats every 20 min) WITHOUT sending RFC 6455 WebSocket Ping frames (which Ninja.WebSockets drops),
+            // and detects half-open/dead sockets in ~24s instead of ~2 hours to prevent zombie "already logged in" lockouts.
+            socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 15);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 3);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
+        }
+        catch
+        {
+            // Some restricted environments reject fine-grained TCP keepalive tuning; ignore if unsupported.
+        }
     }
 
     private static string ComputeWebSocketAcceptKey(string secWebSocketKey)
