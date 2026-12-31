@@ -151,7 +151,15 @@ using (var asm = AssemblyDefinition.ReadAssembly(dllPath, new ReaderParameters
     PatchResult p15 = PatchCoOpCombatLaunchSync(asm);
     Report("15. Fix Co-Op combat launch sync & OnLeave event leak (AppState_AllstarsMap + CoOpSessionManager)", p15, ref appliedCount, ref alreadyPatchedCount);
 
-    PatchResult[] allResults = [p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15];
+    // Patch 16: Fix empty-map softlock before Doomsday (recycle exhausted POI blacklist + auto-recover empty saves on load)
+    PatchResult p16 = PatchEmptyMapSoftlock(asm);
+    Report("16. Fix empty-map softlock before Doomsday (PointOfInterestManager.UpdateNodes + Deserialize)", p16, ref appliedCount, ref alreadyPatchedCount);
+
+    // Patch 17: Restore Mission Accept button popup when clicking a POI on the Overworld Map instead of auto-launching immediately
+    PatchResult p17 = PatchMissionAcceptButton(asm);
+    Report("17. Restore Mission Accept button on POI click (UIAllstarsMapScreen.ConfigurePOI + StartButtonClicked)", p17, ref appliedCount, ref alreadyPatchedCount);
+
+    PatchResult[] allResults = [p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17];
     if (allResults.Any(r => r == PatchResult.Failed))
     {
         Console.WriteLine("\n[ABORT] One or more patches failed to match expected IL. DLL was NOT modified.");
@@ -1372,6 +1380,747 @@ static PatchResult PatchCoOpCombatLaunchSync(AssemblyDefinition asm)
 
     if (patched > 0) return PatchResult.Applied;
     if (already == 2) return PatchResult.AlreadyPatched;
+    return PatchResult.Failed;
+}
+
+static PatchResult PatchEmptyMapSoftlock(AssemblyDefinition asm)
+{
+    int patched = 0;
+    int already = 0;
+
+    TypeDefinition? poiType = asm.MainModule.Types.FirstOrDefault(t => t.FullName == "Progression.PointOfInterestManager");
+    if (poiType is null) return PatchResult.Failed;
+
+    MethodDefinition? updateNodes = poiType.Methods.FirstOrDefault(m => m.Name == "UpdateNodes" && m.Parameters.Count == 0);
+    MethodDefinition? deserialize = poiType.Methods.FirstOrDefault(m => m.Name == "Deserialize" && m.Parameters.Count == 1);
+    MethodDefinition? onNodeCompleted = poiType.Methods.FirstOrDefault(m => m.Name == "OnNodeContentCompleted" && m.Parameters.Count == 1);
+    MethodDefinition? dlMissions = poiType.Methods.FirstOrDefault(m => m.Name == "DownloadedAvailableCombatMissions" && m.Parameters.Count == 1);
+    MethodDefinition? rollNewNode = poiType.Methods.FirstOrDefault(m => m.Name == "RollNewNode" && m.Parameters.Count == 3);
+    MethodDefinition? processNewNode = poiType.Methods.FirstOrDefault(m => m.Name == "ProcessNewNode" && m.Parameters.Count == 1);
+    MethodDefinition? getReadOnly = poiType.Methods.FirstOrDefault(m => m.Name == "get_ReadOnly" && m.Parameters.Count == 0);
+    if (updateNodes is null || !updateNodes.HasBody || deserialize is null || !deserialize.HasBody
+        || onNodeCompleted is null || !onNodeCompleted.HasBody || dlMissions is null || !dlMissions.HasBody
+        || rollNewNode is null || processNewNode is null || getReadOnly is null)
+    {
+        return PatchResult.Failed;
+    }
+
+    FieldDefinition? nodesField = poiType.Fields.FirstOrDefault(f => f.Name == "nodes");
+    FieldDefinition? idealCountField = poiType.Fields.FirstOrDefault(f => f.Name == "idealNodeCount");
+    FieldDefinition? blacklistField = poiType.Fields.FirstOrDefault(f => f.Name == "blackListedNodes");
+    FieldDefinition? completedStrongholdsField = poiType.Fields.FirstOrDefault(f => f.Name == "completedStrongholds");
+    FieldDefinition? strongholdTagField = poiType.Fields.FirstOrDefault(f => f.Name == "StrongholdTag");
+    FieldDefinition? spawnsField = poiType.Fields.FirstOrDefault(f => f.Name == "mapNodeTemplateSpawns");
+    FieldDefinition? serverMissionsField = poiType.Fields.FirstOrDefault(f => f.Name == "serverMissions");
+    FieldDefinition? activeTagsField = poiType.Fields.FirstOrDefault(f => f.Name == "activeTags");
+    FieldDefinition? activeBannedTagsField = poiType.Fields.FirstOrDefault(f => f.Name == "activeBannedTags");
+    if (nodesField is null || idealCountField is null || blacklistField is null || completedStrongholdsField is null
+        || strongholdTagField is null || spawnsField is null || serverMissionsField is null
+        || activeTagsField is null || activeBannedTagsField is null)
+    {
+        return PatchResult.Failed;
+    }
+
+    // Grab existing module references from UpdateNodes, OnNodeContentCompleted, and DownloadedAvailableCombatMissions
+    var uIns = updateNodes.Body.Instructions;
+    MethodReference? nodesGetCount = uIns.FirstOrDefault(i => i.OpCode == OpCodes.Callvirt && i.Operand is MethodReference mr && mr.Name == "get_Count" && mr.DeclaringType.FullName.Contains("PointOfInterestManager/Node"))?.Operand as MethodReference;
+    MethodReference? escGet = uIns.FirstOrDefault(i => i.OpCode == OpCodes.Call && i.Operand is MethodReference mr && mr.DeclaringType.FullName == "Escalation.EscalationProducer" && mr.Name == "Get")?.Operand as MethodReference;
+    MethodReference? escHasDoomsday = uIns.FirstOrDefault(i => i.OpCode == OpCodes.Callvirt && i.Operand is MethodReference mr && mr.DeclaringType.FullName == "Escalation.EscalationProducer" && mr.Name == "HasReachedDoomsday")?.Operand as MethodReference;
+    MethodReference? activeTagsGetKeys = uIns.FirstOrDefault(i => i.OpCode == OpCodes.Callvirt && i.Operand is MethodReference mr && mr.Name == "get_Keys")?.Operand as MethodReference;
+    MethodReference? chArchGet = uIns.FirstOrDefault(i => i.OpCode == OpCodes.Call && i.Operand is MethodReference mr && mr.DeclaringType.FullName == "ChallengeArchivist" && mr.Name == "Get")?.Operand as MethodReference;
+    FieldReference? chArchAddedTags = uIns.FirstOrDefault(i => i.OpCode == OpCodes.Ldfld && i.Operand is FieldReference fr && fr.Name == "addedPOIActiveTags")?.Operand as FieldReference;
+    MethodReference? enumConcatStr = uIns.FirstOrDefault(i => i.OpCode == OpCodes.Call && i.Operand is MethodReference mr && mr.Name == "Concat")?.Operand as MethodReference;
+
+    MethodReference? tagContainsStr = onNodeCompleted.Body.Instructions
+        .FirstOrDefault(i => i.OpCode == OpCodes.Call && i.Operand is MethodReference mr && mr.Name == "Contains" && mr.Parameters.Count == 2)
+        ?.Operand as MethodReference;
+    MethodReference? serverMissionsContainsKey = dlMissions.Body.Instructions
+        .FirstOrDefault(i => i.OpCode == OpCodes.Callvirt && i.Operand is MethodReference mr && mr.Name == "ContainsKey")
+        ?.Operand as MethodReference;
+
+    if (nodesGetCount is null || escGet is null || escHasDoomsday is null || activeTagsGetKeys is null
+        || chArchGet is null || chArchAddedTags is null || enumConcatStr is null
+        || tagContainsStr is null || serverMissionsContainsKey is null)
+    {
+        return PatchResult.Failed;
+    }
+
+    // 16a. Create private helper `bool RecycleExhaustedBlacklist()` on PointOfInterestManager if not yet present
+    const string HelperName = "RecycleExhaustedBlacklist";
+    MethodDefinition? recycleHelper = poiType.Methods.FirstOrDefault(m => m.Name == HelperName && m.Parameters.Count == 0);
+    if (recycleHelper is not null)
+    {
+        already++;
+    }
+    else
+    {
+        TypeDefinition? mntType = asm.MainModule.Types.FirstOrDefault(t => t.FullName == "Progression.MapNodeTemplate");
+        FieldDefinition? mntNodeTagsField = mntType?.Fields.FirstOrDefault(f => f.Name == "nodeTags");
+        TypeDefinition? cntType = asm.MainModule.Types.FirstOrDefault(t => t.FullName == "Progression.CombatNodeTemplate");
+        FieldDefinition? cntMissionIdField = cntType?.Fields.FirstOrDefault(f => f.Name == "MissionId");
+        if (mntType is null || mntNodeTagsField is null || cntType is null || cntMissionIdField is null)
+        {
+            return PatchResult.Failed;
+        }
+
+        TypeDefinition? unityObjType = mntType.BaseType?.Resolve();
+        while (unityObjType is not null && unityObjType.FullName != "UnityEngine.Object")
+        {
+            unityObjType = unityObjType.BaseType?.Resolve();
+        }
+        MethodDefinition? getNameDef = unityObjType?.Methods.FirstOrDefault(m => m.Name == "get_name" && m.Parameters.Count == 0);
+        MethodDefinition? objEqualityDef = unityObjType?.Methods.FirstOrDefault(m => m.Name == "op_Equality" && m.Parameters.Count == 2);
+        MethodDefinition? strEqualityDef = asm.MainModule.TypeSystem.String.Resolve()
+            ?.Methods.FirstOrDefault(m => m.Name == "op_Equality" && m.Parameters.Count == 2);
+
+        if (getNameDef is null || objEqualityDef is null || strEqualityDef is null) return PatchResult.Failed;
+        if (blacklistField.FieldType is not GenericInstanceType listMntType || spawnsField.FieldType is not GenericInstanceType dictMntIntType)
+        {
+            return PatchResult.Failed;
+        }
+
+        TypeDefinition? listDef = listMntType.Resolve();
+        TypeDefinition? dictDef = dictMntIntType.Resolve();
+        MethodDefinition? listGetCountDef = listDef?.Methods.FirstOrDefault(m => m.Name == "get_Count" && m.Parameters.Count == 0);
+        MethodDefinition? listGetItemDef = listDef?.Methods.FirstOrDefault(m => m.Name == "get_Item" && m.Parameters.Count == 1);
+        MethodDefinition? listRemoveAtDef = listDef?.Methods.FirstOrDefault(m => m.Name == "RemoveAt" && m.Parameters.Count == 1);
+        MethodDefinition? listContainsDef = listDef?.Methods.FirstOrDefault(m => m.Name == "Contains" && m.Parameters.Count == 1);
+        MethodDefinition? dictRemoveDef = dictDef?.Methods.FirstOrDefault(m => m.Name == "Remove" && m.Parameters.Count == 1);
+        if (listGetCountDef is null || listGetItemDef is null || listRemoveAtDef is null || listContainsDef is null || dictRemoveDef is null)
+        {
+            return PatchResult.Failed;
+        }
+
+        MethodReference listGetCount = MakeClosedMethod(asm.MainModule, listGetCountDef, listMntType);
+        MethodReference listGetItem = MakeClosedMethod(asm.MainModule, listGetItemDef, listMntType);
+        MethodReference listRemoveAt = MakeClosedMethod(asm.MainModule, listRemoveAtDef, listMntType);
+        MethodReference listContains = MakeClosedMethod(asm.MainModule, listContainsDef, listMntType);
+        MethodReference dictRemove = MakeClosedMethod(asm.MainModule, dictRemoveDef, dictMntIntType);
+        MethodReference getNameRef = asm.MainModule.ImportReference(getNameDef);
+        MethodReference objEqualityRef = asm.MainModule.ImportReference(objEqualityDef);
+        MethodReference strEqualityRef = asm.MainModule.ImportReference(strEqualityDef);
+
+        recycleHelper = new MethodDefinition(HelperName, MethodAttributes.Private | MethodAttributes.HideBySig, asm.MainModule.TypeSystem.Boolean);
+        recycleHelper.Body.InitLocals = true;
+        var vRecycled = new VariableDefinition(asm.MainModule.TypeSystem.Boolean); // V_0
+        var vIdx = new VariableDefinition(asm.MainModule.TypeSystem.Int32);        // V_1
+        var vTpl = new VariableDefinition(mntType);                                // V_2
+        var vCnt = new VariableDefinition(cntType);                                // V_3
+        recycleHelper.Body.Variables.Add(vRecycled);
+        recycleHelper.Body.Variables.Add(vIdx);
+        recycleHelper.Body.Variables.Add(vTpl);
+        recycleHelper.Body.Variables.Add(vCnt);
+
+        ILProcessor il = recycleHelper.Body.GetILProcessor();
+        Instruction loopCheck = il.Create(OpCodes.Ldloc, vIdx);
+        Instruction loopBody = il.Create(OpCodes.Ldarg_0);
+        Instruction nextIter = il.Create(OpCodes.Ldloc, vIdx);
+        Instruction doRecycle = il.Create(OpCodes.Ldarg_0);
+
+        // bool recycled = false;
+        il.Append(il.Create(OpCodes.Ldc_I4_0));
+        il.Append(il.Create(OpCodes.Stloc, vRecycled));
+        // int i = blackListedNodes.Count - 1;
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Ldfld, blacklistField));
+        il.Append(il.Create(OpCodes.Callvirt, listGetCount));
+        il.Append(il.Create(OpCodes.Ldc_I4_1));
+        il.Append(il.Create(OpCodes.Sub));
+        il.Append(il.Create(OpCodes.Stloc, vIdx));
+        il.Append(il.Create(OpCodes.Br, loopCheck));
+
+        // loopBody: MapNodeTemplate t = blackListedNodes[i];
+        il.Append(loopBody);
+        il.Append(il.Create(OpCodes.Ldfld, blacklistField));
+        il.Append(il.Create(OpCodes.Ldloc, vIdx));
+        il.Append(il.Create(OpCodes.Callvirt, listGetItem));
+        il.Append(il.Create(OpCodes.Stloc, vTpl));
+
+        // if (t == null) continue;
+        il.Append(il.Create(OpCodes.Ldloc, vTpl));
+        il.Append(il.Create(OpCodes.Ldnull));
+        il.Append(il.Create(OpCodes.Call, objEqualityRef));
+        il.Append(il.Create(OpCodes.Brtrue, nextIter));
+
+        // if (completedStrongholds.Contains(t)) continue;
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Ldfld, completedStrongholdsField));
+        il.Append(il.Create(OpCodes.Ldloc, vTpl));
+        il.Append(il.Create(OpCodes.Callvirt, listContains));
+        il.Append(il.Create(OpCodes.Brtrue, nextIter));
+
+        // if (t.nodeTags != null && t.nodeTags.Contains(StrongholdTag)) continue;
+        Instruction afterTagCheck = il.Create(OpCodes.Ldloc, vTpl);
+        il.Append(il.Create(OpCodes.Ldloc, vTpl));
+        il.Append(il.Create(OpCodes.Ldfld, mntNodeTagsField));
+        il.Append(il.Create(OpCodes.Brfalse, afterTagCheck));
+        il.Append(il.Create(OpCodes.Ldloc, vTpl));
+        il.Append(il.Create(OpCodes.Ldfld, mntNodeTagsField));
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Ldfld, strongholdTagField));
+        il.Append(il.Create(OpCodes.Call, tagContainsStr));
+        il.Append(il.Create(OpCodes.Brtrue, nextIter));
+
+        // if (t.name == "Day1_ReactorIntro") continue;
+        il.Append(afterTagCheck);
+        il.Append(il.Create(OpCodes.Callvirt, getNameRef));
+        il.Append(il.Create(OpCodes.Ldstr, "Day1_ReactorIntro"));
+        il.Append(il.Create(OpCodes.Call, strEqualityRef));
+        il.Append(il.Create(OpCodes.Brtrue, nextIter));
+
+        // CombatNodeTemplate ct = t as CombatNodeTemplate;
+        // if (ct != null && ct.MissionId > 0 && (serverMissions == null || !serverMissions.ContainsKey(ct.MissionId))) continue;
+        il.Append(il.Create(OpCodes.Ldloc, vTpl));
+        il.Append(il.Create(OpCodes.Isinst, cntType));
+        il.Append(il.Create(OpCodes.Stloc, vCnt));
+        il.Append(il.Create(OpCodes.Ldloc, vCnt));
+        il.Append(il.Create(OpCodes.Brfalse, doRecycle));
+        il.Append(il.Create(OpCodes.Ldloc, vCnt));
+        il.Append(il.Create(OpCodes.Ldfld, cntMissionIdField));
+        il.Append(il.Create(OpCodes.Ldc_I4_0));
+        il.Append(il.Create(OpCodes.Ble, doRecycle));
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Ldfld, serverMissionsField));
+        il.Append(il.Create(OpCodes.Brfalse, nextIter));
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Ldfld, serverMissionsField));
+        il.Append(il.Create(OpCodes.Ldloc, vCnt));
+        il.Append(il.Create(OpCodes.Ldfld, cntMissionIdField));
+        il.Append(il.Create(OpCodes.Callvirt, serverMissionsContainsKey));
+        il.Append(il.Create(OpCodes.Brfalse, nextIter));
+
+        // doRecycle: blackListedNodes.RemoveAt(i); mapNodeTemplateSpawns.Remove(t); recycled = true;
+        il.Append(doRecycle);
+        il.Append(il.Create(OpCodes.Ldfld, blacklistField));
+        il.Append(il.Create(OpCodes.Ldloc, vIdx));
+        il.Append(il.Create(OpCodes.Callvirt, listRemoveAt));
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Ldfld, spawnsField));
+        il.Append(il.Create(OpCodes.Ldloc, vTpl));
+        il.Append(il.Create(OpCodes.Callvirt, dictRemove));
+        il.Append(il.Create(OpCodes.Pop));
+        il.Append(il.Create(OpCodes.Ldc_I4_1));
+        il.Append(il.Create(OpCodes.Stloc, vRecycled));
+
+        // nextIter: i--;
+        il.Append(nextIter);
+        il.Append(il.Create(OpCodes.Ldc_I4_1));
+        il.Append(il.Create(OpCodes.Sub));
+        il.Append(il.Create(OpCodes.Stloc, vIdx));
+
+        // loopCheck: if (i >= 0) goto loopBody;
+        il.Append(loopCheck);
+        il.Append(il.Create(OpCodes.Ldc_I4_0));
+        il.Append(il.Create(OpCodes.Bge, loopBody));
+
+        // return recycled;
+        il.Append(il.Create(OpCodes.Ldloc, vRecycled));
+        il.Append(il.Create(OpCodes.Ret));
+
+        recycleHelper.Body.OptimizeMacros();
+        poiType.Methods.Add(recycleHelper);
+        patched++;
+    }
+
+    // 16b. PointOfInterestManager.UpdateNodes:
+    //      If nodes.Count == 0 && !EscalationProducer.Get().HasReachedDoomsday(), recycle exhausted blacklist and re-roll!
+    bool updateAlreadyPatched = uIns.Any(i => i.OpCode == OpCodes.Call && i.Operand is MethodReference mr && mr.Name == HelperName);
+    if (updateAlreadyPatched)
+    {
+        already++;
+    }
+    else
+    {
+        Instruction origRet = uIns[^1];
+        if (origRet.OpCode != OpCodes.Ret) return PatchResult.Failed;
+
+        updateNodes.Body.SimplifyMacros();
+        var vNode2 = new VariableDefinition(rollNewNode.ReturnType);
+        updateNodes.Body.Variables.Add(vNode2);
+
+        ILProcessor il = updateNodes.Body.GetILProcessor();
+        // Reuse origRet in-place so existing branches (brfalse/bge -> origRet) enter the anti-softlock check!
+        origRet.OpCode = OpCodes.Ldarg_0;
+        origRet.Operand = null;
+
+        Instruction finalRet = il.Create(OpCodes.Ret);
+        Instruction rerollCheck = il.Create(OpCodes.Ldarg_0);
+        Instruction rerollBody = il.Create(OpCodes.Ldarg_0);
+        Instruction fallbackCheck = il.Create(OpCodes.Ldarg_0);
+
+        // if (nodes.Count != 0) return;
+        il.Append(il.Create(OpCodes.Ldfld, nodesField));
+        il.Append(il.Create(OpCodes.Callvirt, nodesGetCount));
+        il.Append(il.Create(OpCodes.Brtrue, finalRet));
+
+        // if (EscalationProducer.Get().HasReachedDoomsday()) return;
+        il.Append(il.Create(OpCodes.Call, escGet));
+        il.Append(il.Create(OpCodes.Callvirt, escHasDoomsday));
+        il.Append(il.Create(OpCodes.Brtrue, finalRet));
+
+        // if (!RecycleExhaustedBlacklist()) goto fallbackCheck;
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Call, recycleHelper));
+        il.Append(il.Create(OpCodes.Brfalse, fallbackCheck));
+
+        // while (nodes.Count < idealNodeCount && !EscalationProducer.Get().HasReachedDoomsday())
+        il.Append(il.Create(OpCodes.Br, rerollCheck));
+        il.Append(rerollBody);
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Ldfld, activeTagsField));
+        il.Append(il.Create(OpCodes.Callvirt, activeTagsGetKeys));
+        il.Append(il.Create(OpCodes.Call, chArchGet));
+        il.Append(il.Create(OpCodes.Ldfld, chArchAddedTags));
+        il.Append(il.Create(OpCodes.Call, enumConcatStr));
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Ldfld, activeTagsField));
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Ldfld, activeBannedTagsField));
+        il.Append(il.Create(OpCodes.Call, rollNewNode));
+        il.Append(il.Create(OpCodes.Stloc, vNode2));
+        il.Append(il.Create(OpCodes.Ldloc, vNode2));
+        il.Append(il.Create(OpCodes.Brfalse, fallbackCheck));
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Ldloc, vNode2));
+        il.Append(il.Create(OpCodes.Call, processNewNode));
+
+        il.Append(rerollCheck);
+        il.Append(il.Create(OpCodes.Ldfld, nodesField));
+        il.Append(il.Create(OpCodes.Callvirt, nodesGetCount));
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Ldfld, idealCountField));
+        il.Append(il.Create(OpCodes.Bge, fallbackCheck));
+        il.Append(il.Create(OpCodes.Call, escGet));
+        il.Append(il.Create(OpCodes.Callvirt, escHasDoomsday));
+        il.Append(il.Create(OpCodes.Brfalse, rerollBody));
+
+        // Last-resort fallback: if nodes.Count == 0 still, roll directly from ["CombatMission"] ignoring idealCounts & bannedTags
+        il.Append(fallbackCheck);
+        il.Append(il.Create(OpCodes.Ldfld, nodesField));
+        il.Append(il.Create(OpCodes.Callvirt, nodesGetCount));
+        il.Append(il.Create(OpCodes.Brtrue, finalRet));
+
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Ldc_I4_1));
+        il.Append(il.Create(OpCodes.Newarr, asm.MainModule.TypeSystem.String));
+        il.Append(il.Create(OpCodes.Dup));
+        il.Append(il.Create(OpCodes.Ldc_I4_0));
+        il.Append(il.Create(OpCodes.Ldstr, "CombatMission"));
+        il.Append(il.Create(OpCodes.Stelem_Ref));
+        il.Append(il.Create(OpCodes.Ldnull));
+        il.Append(il.Create(OpCodes.Ldnull));
+        il.Append(il.Create(OpCodes.Call, rollNewNode));
+        il.Append(il.Create(OpCodes.Stloc, vNode2));
+        il.Append(il.Create(OpCodes.Ldloc, vNode2));
+        il.Append(il.Create(OpCodes.Brfalse, finalRet));
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Ldloc, vNode2));
+        il.Append(il.Create(OpCodes.Call, processNewNode));
+
+        il.Append(finalRet);
+        updateNodes.Body.OptimizeMacros();
+        patched++;
+    }
+
+    // 16c. PointOfInterestManager.Deserialize:
+    //      If loading a previously softlocked save with nodes.Count == 0 before Doomsday (and !ReadOnly), call UpdateNodes()!
+    var dIns = deserialize.Body.Instructions;
+    bool deserAlreadyPatched = dIns.Any(i => i.OpCode == OpCodes.Call && i.Operand is MethodReference mr && mr.Name == "UpdateNodes");
+    if (deserAlreadyPatched)
+    {
+        already++;
+    }
+    else
+    {
+        int onDeserLoadIdx = -1;
+        for (int i = 1; i < dIns.Count; i++)
+        {
+            if (dIns[i - 1].OpCode == OpCodes.Ldarg_0
+                && dIns[i].OpCode == OpCodes.Ldfld
+                && dIns[i].Operand is FieldReference fr && fr.Name == "OnDeserialized")
+            {
+                onDeserLoadIdx = i - 1;
+                break;
+            }
+        }
+        if (onDeserLoadIdx < 0) return PatchResult.Failed;
+
+        deserialize.Body.SimplifyMacros();
+        ILProcessor il = deserialize.Body.GetILProcessor();
+
+        // Reuse dIns[onDeserLoadIdx] in-place so `leave.s IL_01dd` jumps cleanly into our check!
+        Instruction anchor = dIns[onDeserLoadIdx];
+        Instruction invokeOnDeser = il.Create(OpCodes.Ldarg_0);
+
+        // anchor is already Ldarg_0 -> check if (!ReadOnly && nodes.Count == 0 && !HasReachedDoomsday()) UpdateNodes();
+        Instruction[] inserted =
+        [
+            il.Create(OpCodes.Call, getReadOnly),
+            il.Create(OpCodes.Brtrue, invokeOnDeser),
+            il.Create(OpCodes.Ldarg_0),
+            il.Create(OpCodes.Ldfld, nodesField),
+            il.Create(OpCodes.Callvirt, nodesGetCount),
+            il.Create(OpCodes.Brtrue, invokeOnDeser),
+            il.Create(OpCodes.Call, escGet),
+            il.Create(OpCodes.Callvirt, escHasDoomsday),
+            il.Create(OpCodes.Brtrue, invokeOnDeser),
+            il.Create(OpCodes.Ldarg_0),
+            il.Create(OpCodes.Call, updateNodes),
+            invokeOnDeser
+        ];
+
+        Instruction prev = anchor;
+        foreach (Instruction next in inserted)
+        {
+            il.InsertAfter(prev, next);
+            prev = next;
+        }
+
+        deserialize.Body.OptimizeMacros();
+        patched++;
+    }
+
+    if (patched > 0) return PatchResult.Applied;
+    if (already == 3) return PatchResult.AlreadyPatched;
+    return PatchResult.Failed;
+}
+
+static MethodReference MakeClosedMethod(ModuleDefinition module, MethodDefinition methodDef, GenericInstanceType closedDeclaringType)
+{
+    TypeReference returnType = methodDef.ReturnType is GenericParameter
+        ? methodDef.ReturnType
+        : module.ImportReference(methodDef.ReturnType);
+    var methodRef = new MethodReference(methodDef.Name, returnType, closedDeclaringType)
+    {
+        HasThis = methodDef.HasThis,
+        ExplicitThis = methodDef.ExplicitThis,
+        CallingConvention = methodDef.CallingConvention
+    };
+    foreach (ParameterDefinition p in methodDef.Parameters)
+    {
+        TypeReference paramType = p.ParameterType is GenericParameter ? p.ParameterType : module.ImportReference(p.ParameterType);
+        methodRef.Parameters.Add(new ParameterDefinition(paramType));
+    }
+    return methodRef;
+}
+
+static PatchResult PatchMissionAcceptButton(AssemblyDefinition asm)
+{
+    int patched = 0;
+    int already = 0;
+
+    TypeDefinition? mapScreen = asm.MainModule.Types.FirstOrDefault(t => t.FullName == "UIAllstarsMapScreen");
+    TypeDefinition? infoBoxType = asm.MainModule.Types.FirstOrDefault(t => t.FullName == "UIAllstarsMapPOIInfoBox");
+    if (mapScreen is null || infoBoxType is null) return PatchResult.Failed;
+
+    // 17a. UIAllstarsMapScreen/<>c__DisplayClass*::<ConfigurePOI>b__0:
+    //      Pass showNegotiatingIndicator = false to OpenAllstarsMapPOIInfoBox and remove the immediate StartButtonClicked() call
+    //      so the Mission Accept (startButton) popup stays open until the player clicks Accept (or clicks outside to cancel).
+    MethodDefinition? clickLambda = null;
+    foreach (TypeDefinition nt in mapScreen.NestedTypes)
+    {
+        foreach (MethodDefinition m in nt.Methods.Where(m => m.HasBody))
+        {
+            if (m.Body.Instructions.Any(i => i.OpCode == OpCodes.Call && i.Operand is MethodReference mr && mr.Name == "OpenAllstarsMapPOIInfoBox"))
+            {
+                clickLambda = m;
+                break;
+            }
+        }
+        if (clickLambda is not null) break;
+    }
+    if (clickLambda is null) return PatchResult.Failed;
+
+    var cIns = clickLambda.Body.Instructions;
+    int openIdx = -1;
+    for (int i = 0; i < cIns.Count; i++)
+    {
+        if (cIns[i].OpCode == OpCodes.Call && cIns[i].Operand is MethodReference mr && mr.Name == "OpenAllstarsMapPOIInfoBox")
+        {
+            openIdx = i;
+            break;
+        }
+    }
+    if (openIdx < 2) return PatchResult.Failed;
+
+    bool lambdaAlreadyPatched = cIns[openIdx - 1].OpCode == OpCodes.Ldc_I4_0
+        && !cIns.Any(i => i.OpCode == OpCodes.Call && i.Operand is MethodReference mr && mr.Name == "StartButtonClicked");
+    if (lambdaAlreadyPatched)
+    {
+        already++;
+    }
+    else
+    {
+        // Replace `ldloc.0; callvirt IsSoloOrHosting` before OpenAllstarsMapPOIInfoBox with `nop; ldc.i4.0`
+        if (cIns[openIdx - 1].OpCode != OpCodes.Callvirt
+            || cIns[openIdx - 1].Operand is not MethodReference isHostMr
+            || isHostMr.Name != "IsSoloOrHosting")
+        {
+            return PatchResult.Failed;
+        }
+
+        cIns[openIdx - 2].OpCode = OpCodes.Nop;
+        cIns[openIdx - 2].Operand = null;
+        cIns[openIdx - 1].OpCode = OpCodes.Ldc_I4_0;
+        cIns[openIdx - 1].Operand = null;
+
+        // NOP out everything between `stfld nodeInfoBox` and the final `ret` (removes `if (IsSoloOrHosting()) StartButtonClicked();`)
+        int stBoxIdx = -1;
+        for (int i = openIdx + 1; i < cIns.Count; i++)
+        {
+            if (cIns[i].OpCode == OpCodes.Stfld && cIns[i].Operand is FieldReference fr && fr.Name == "nodeInfoBox")
+            {
+                stBoxIdx = i;
+                break;
+            }
+        }
+        if (stBoxIdx < 0 || cIns[^1].OpCode != OpCodes.Ret) return PatchResult.Failed;
+
+        for (int i = stBoxIdx + 1; i < cIns.Count - 1; i++)
+        {
+            cIns[i].OpCode = OpCodes.Nop;
+            cIns[i].Operand = null;
+        }
+        patched++;
+    }
+
+    // 17b. UIAllstarsMapScreen.StartButtonClicked:
+    //      - Guard against double-click / double-invocation if nodeInfoBox == null or nodeInfoBox.isGameAcceptedAndLoading is true.
+    //      - For Recon/Store: CloseDialog(nodeInfoBox) and clear nodeInfoBox = null so a second invocation cannot re-run StartNode.
+    //      - For CombatNode: call nodeInfoBox.ShowNegotiatingIndicator() so the Accept button hides and the loading spinner shows.
+    MethodDefinition? startBtnClicked = mapScreen.Methods.FirstOrDefault(m => m.Name == "StartButtonClicked" && m.Parameters.Count == 0);
+    MethodDefinition? mapScreenGet = mapScreen.Methods.FirstOrDefault(m => m.Name == "Get" && m.Parameters.Count == 0);
+    FieldDefinition? nodeInfoBoxField = mapScreen.Fields.FirstOrDefault(f => f.Name == "nodeInfoBox");
+    MethodDefinition? showNegMethod = infoBoxType.Methods.FirstOrDefault(m => m.Name == "ShowNegotiatingIndicator" && m.Parameters.Count == 0);
+    MethodDefinition? getAcceptedLoading = infoBoxType.Methods.FirstOrDefault(m => m.Name == "get_isGameAcceptedAndLoading" && m.Parameters.Count == 0);
+    if (startBtnClicked is null || !startBtnClicked.HasBody || mapScreenGet is null || nodeInfoBoxField is null || showNegMethod is null || getAcceptedLoading is null)
+    {
+        return PatchResult.Failed;
+    }
+
+    var sIns = startBtnClicked.Body.Instructions;
+    bool startBtnAlreadyPatched = sIns.Any(i => i.OpCode == OpCodes.Callvirt && i.Operand is MethodReference mr && mr.Name == "ShowNegotiatingIndicator")
+        && sIns.Any(i => i.OpCode == OpCodes.Stfld && i.Operand is FieldReference fr && fr.Name == "nodeInfoBox");
+    if (startBtnAlreadyPatched)
+    {
+        already++;
+    }
+    else
+    {
+        TypeDefinition? unityObjType = infoBoxType.BaseType?.Resolve();
+        while (unityObjType is not null && unityObjType.FullName != "UnityEngine.Object")
+        {
+            unityObjType = unityObjType.BaseType?.Resolve();
+        }
+        MethodDefinition? opInequalityDef = unityObjType?.Methods.FirstOrDefault(m => m.Name == "op_Inequality" && m.Parameters.Count == 2);
+        MethodDefinition? opEqualityDef = unityObjType?.Methods.FirstOrDefault(m => m.Name == "op_Equality" && m.Parameters.Count == 2);
+        if (opInequalityDef is null || opEqualityDef is null) return PatchResult.Failed;
+        MethodReference opInequalityRef = asm.MainModule.ImportReference(opInequalityDef);
+        MethodReference opEqualityRef = asm.MainModule.ImportReference(opEqualityDef);
+
+        startBtnClicked.Body.SimplifyMacros();
+        ILProcessor il = startBtnClicked.Body.GetILProcessor();
+        Instruction finalRet = sIns[^1];
+        if (finalRet.OpCode != OpCodes.Ret) return PatchResult.Failed;
+
+        // If upgrading from previous Patch 17b (already has ShowNegotiatingIndicator), just ensure null-guard returns and CloseDialog clears nodeInfoBox
+        bool hasShowNeg = sIns.Any(i => i.OpCode == OpCodes.Callvirt && i.Operand is MethodReference mr && mr.Name == "ShowNegotiatingIndicator");
+        if (!hasShowNeg)
+        {
+            int storeBrIdx = -1;
+            for (int i = 1; i < sIns.Count - 1; i++)
+            {
+                if (sIns[i - 1].OpCode == OpCodes.Isinst
+                    && sIns[i - 1].Operand is TypeReference tr && tr.FullName == "Progression.StoreNode"
+                    && (sIns[i].OpCode == OpCodes.Brfalse || sIns[i].OpCode == OpCodes.Brfalse_S))
+                {
+                    storeBrIdx = i;
+                    break;
+                }
+            }
+            if (storeBrIdx < 0 || sIns[storeBrIdx].Operand is not Instruction startNodeAnchor) return PatchResult.Failed;
+
+            // 1) Top guard: if (nodeInfoBox == null || nodeInfoBox.isGameAcceptedAndLoading) return;
+            Instruction origFirst = sIns[0];
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ldfld, nodeInfoBoxField));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ldnull));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Call, opEqualityRef));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Brtrue, finalRet));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ldfld, nodeInfoBoxField));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Callvirt, getAcceptedLoading));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Brtrue, finalRet));
+
+            // 2) After CloseDialog (Recon/Store), set nodeInfoBox = null and jump to startNodeAnchor;
+            //    else (CombatNode), call nodeInfoBox.ShowNegotiatingIndicator().
+            Instruction combatElseStart = il.Create(OpCodes.Ldarg_0);
+            il.InsertBefore(startNodeAnchor, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(startNodeAnchor, il.Create(OpCodes.Ldnull));
+            il.InsertBefore(startNodeAnchor, il.Create(OpCodes.Stfld, nodeInfoBoxField));
+            il.InsertBefore(startNodeAnchor, il.Create(OpCodes.Br, startNodeAnchor));
+            il.InsertBefore(startNodeAnchor, combatElseStart);
+            il.InsertBefore(startNodeAnchor, il.Create(OpCodes.Ldfld, nodeInfoBoxField));
+            il.InsertBefore(startNodeAnchor, il.Create(OpCodes.Ldnull));
+            il.InsertBefore(startNodeAnchor, il.Create(OpCodes.Call, opInequalityRef));
+            il.InsertBefore(startNodeAnchor, il.Create(OpCodes.Brfalse, startNodeAnchor));
+            il.InsertBefore(startNodeAnchor, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(startNodeAnchor, il.Create(OpCodes.Ldfld, nodeInfoBoxField));
+            il.InsertBefore(startNodeAnchor, il.Create(OpCodes.Callvirt, showNegMethod));
+
+            foreach (Instruction ins in sIns)
+            {
+                if (ins.OpCode == OpCodes.Brfalse && ReferenceEquals(ins.Operand, startNodeAnchor))
+                {
+                    int idx = sIns.IndexOf(ins);
+                    if (idx > 0 && sIns[idx - 1].OpCode == OpCodes.Isinst)
+                    {
+                        ins.Operand = combatElseStart;
+                        break;
+                    }
+                }
+            }
+        }
+        else
+        {
+            // Upgrade previous 17b: make top null-check return early on null & clear nodeInfoBox = null right after CloseDialog
+            if (sIns.Count > 4 && sIns[3].OpCode == OpCodes.Call && sIns[3].Operand is MethodReference mr && mr.Name == "op_Inequality" && sIns[4].OpCode == OpCodes.Brfalse)
+            {
+                sIns[3].Operand = opEqualityRef;
+                sIns[4].OpCode = OpCodes.Brtrue;
+                sIns[4].Operand = finalRet;
+            }
+            Instruction? closeCall = sIns.FirstOrDefault(i => i.OpCode == OpCodes.Callvirt && i.Operand is MethodReference cmr && cmr.Name == "CloseDialog");
+            if (closeCall is null) return PatchResult.Failed;
+            Instruction n1 = il.Create(OpCodes.Ldarg_0);
+            Instruction n2 = il.Create(OpCodes.Ldnull);
+            Instruction n3 = il.Create(OpCodes.Stfld, nodeInfoBoxField);
+            il.InsertAfter(closeCall, n1);
+            il.InsertAfter(n1, n2);
+            il.InsertAfter(n2, n3);
+        }
+
+        startBtnClicked.Body.OptimizeMacros();
+        patched++;
+    }
+
+    // 17c. UIAllstarsMapPOIInfoBox.Start:
+    //      - Lower alphaHitTestMinimumThreshold from 1.0f to 0.1f so anti-aliased sprite edges don't reject clicks.
+    //      - Re-enable the inactive CornerConfirmButton GameObject (SetActive(true), interactable = true, SetAsLastSibling()).
+    //      - Wire startButton.onClick directly to UIAllstarsMapScreen.Get().StartButtonClicked() so clicking Accept always launches!
+    MethodDefinition? boxStart = infoBoxType.Methods.FirstOrDefault(m => m.Name == "Start" && m.Parameters.Count == 0);
+    FieldDefinition? startBtnField = infoBoxType.Fields.FirstOrDefault(f => f.Name == "startButton");
+    if (boxStart is null || !boxStart.HasBody || startBtnField is null) return PatchResult.Failed;
+
+    var bIns = boxStart.Body.Instructions;
+    bool startBtnWiredPatched = bIns.Any(i => i.OpCode == OpCodes.Ldftn && i.Operand is MethodReference mr && mr.Name == "StartButtonClicked");
+    if (startBtnWiredPatched)
+    {
+        already++;
+    }
+    else
+    {
+        int alphaIdx = -1;
+        for (int i = 0; i < bIns.Count; i++)
+        {
+            if (bIns[i].OpCode == OpCodes.Callvirt && bIns[i].Operand is MethodReference mr && mr.Name == "set_alphaHitTestMinimumThreshold")
+            {
+                alphaIdx = i;
+                break;
+            }
+        }
+        if (alphaIdx < 1) return PatchResult.Failed;
+
+        // Change alphaHitTestMinimumThreshold from 1.0f to 0.1f
+        if (bIns[alphaIdx - 1].OpCode == OpCodes.Ldc_R4)
+        {
+            bIns[alphaIdx - 1].Operand = 0.1f;
+        }
+
+        MethodReference? getGameObjectRef = bIns
+            .FirstOrDefault(i => i.OpCode == OpCodes.Callvirt && i.Operand is MethodReference mr && mr.Name == "get_gameObject")
+            ?.Operand as MethodReference;
+        MethodReference? getTransformRef = bIns
+            .FirstOrDefault(i => i.OpCode == OpCodes.Callvirt && i.Operand is MethodReference mr && mr.Name == "get_transform")
+            ?.Operand as MethodReference;
+        MethodReference? getOnClickRef = bIns
+            .FirstOrDefault(i => i.OpCode == OpCodes.Callvirt && i.Operand is MethodReference mr && mr.Name == "get_onClick")
+            ?.Operand as MethodReference;
+        MethodReference? unityActionCtorRef = bIns
+            .FirstOrDefault(i => i.OpCode == OpCodes.Newobj && i.Operand is MethodReference mr && mr.DeclaringType.FullName == "UnityEngine.Events.UnityAction")
+            ?.Operand as MethodReference;
+        MethodReference? addListenerRef = bIns
+            .FirstOrDefault(i => i.OpCode == OpCodes.Callvirt && i.Operand is MethodReference mr && mr.Name == "AddListener")
+            ?.Operand as MethodReference;
+
+        TypeDefinition? goType = getGameObjectRef?.ReturnType.Resolve();
+        MethodDefinition? setActiveDef = goType?.Methods.FirstOrDefault(m => m.Name == "SetActive" && m.Parameters.Count == 1);
+        TypeDefinition? transformType = getTransformRef?.ReturnType.Resolve();
+        MethodDefinition? setAsLastSiblingDef = transformType?.Methods.FirstOrDefault(m => m.Name == "SetAsLastSibling" && m.Parameters.Count == 0);
+        TypeDefinition? selectableType = startBtnField.FieldType.Resolve()?.BaseType?.Resolve();
+        MethodDefinition? setInteractableDef = selectableType?.Methods.FirstOrDefault(m => m.Name == "set_interactable" && m.Parameters.Count == 1);
+
+        if (getGameObjectRef is null || getTransformRef is null || getOnClickRef is null
+            || unityActionCtorRef is null || addListenerRef is null
+            || setActiveDef is null || setAsLastSiblingDef is null || setInteractableDef is null)
+        {
+            return PatchResult.Failed;
+        }
+
+        MethodReference setActiveRef = asm.MainModule.ImportReference(setActiveDef);
+        MethodReference setAsLastSiblingRef = asm.MainModule.ImportReference(setAsLastSiblingDef);
+        MethodReference setInteractableRef = asm.MainModule.ImportReference(setInteractableDef);
+
+        boxStart.Body.SimplifyMacros();
+        ILProcessor il = boxStart.Body.GetILProcessor();
+
+        bool alreadyHasSetActive = bIns.Any(i => i.OpCode == OpCodes.Callvirt && i.Operand is MethodReference mr && mr.Name == "SetActive");
+        Instruction anchor = bIns[alphaIdx];
+
+        var toInsert = new List<Instruction>();
+        if (!alreadyHasSetActive)
+        {
+            // startButton.gameObject.SetActive(true);
+            toInsert.Add(il.Create(OpCodes.Ldarg_0));
+            toInsert.Add(il.Create(OpCodes.Ldfld, startBtnField));
+            toInsert.Add(il.Create(OpCodes.Callvirt, getGameObjectRef));
+            toInsert.Add(il.Create(OpCodes.Ldc_I4_1));
+            toInsert.Add(il.Create(OpCodes.Callvirt, setActiveRef));
+            // startButton.interactable = true;
+            toInsert.Add(il.Create(OpCodes.Ldarg_0));
+            toInsert.Add(il.Create(OpCodes.Ldfld, startBtnField));
+            toInsert.Add(il.Create(OpCodes.Ldc_I4_1));
+            toInsert.Add(il.Create(OpCodes.Callvirt, setInteractableRef));
+        }
+
+        // startButton.transform.SetAsLastSibling();
+        toInsert.Add(il.Create(OpCodes.Ldarg_0));
+        toInsert.Add(il.Create(OpCodes.Ldfld, startBtnField));
+        toInsert.Add(il.Create(OpCodes.Callvirt, getTransformRef));
+        toInsert.Add(il.Create(OpCodes.Callvirt, setAsLastSiblingRef));
+
+        // startButton.onClick.AddListener(UIAllstarsMapScreen.Get().StartButtonClicked);
+        toInsert.Add(il.Create(OpCodes.Ldarg_0));
+        toInsert.Add(il.Create(OpCodes.Ldfld, startBtnField));
+        toInsert.Add(il.Create(OpCodes.Callvirt, getOnClickRef));
+        toInsert.Add(il.Create(OpCodes.Call, mapScreenGet));
+        toInsert.Add(il.Create(OpCodes.Ldftn, startBtnClicked));
+        toInsert.Add(il.Create(OpCodes.Newobj, unityActionCtorRef));
+        toInsert.Add(il.Create(OpCodes.Callvirt, addListenerRef));
+
+        Instruction prev = anchor;
+        foreach (Instruction next in toInsert)
+        {
+            il.InsertAfter(prev, next);
+            prev = next;
+        }
+
+        boxStart.Body.OptimizeMacros();
+        patched++;
+    }
+
+    if (patched > 0) return PatchResult.Applied;
+    if (already == 3) return PatchResult.AlreadyPatched;
     return PatchResult.Failed;
 }
 
